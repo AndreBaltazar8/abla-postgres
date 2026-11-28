@@ -38,7 +38,7 @@ fun relayWhole(bytes: string): int {
     if (end <= bytes.size) end else 0
 }
 
-fun relayServe(client: TcpConnection, config: TlsServerConfig, serverPort: int, mode: string): void {
+trusted fun relayServe(client: TcpConnection, config: TlsServerConfig, serverPort: int, mode: string): void {
     // The client's SSLRequest, then TLS here; the same toward the server.
     val request = client.readWithTimeoutResult(8, 5000).bytes
     if (request.size != 8) return

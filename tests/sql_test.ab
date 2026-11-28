@@ -10,7 +10,7 @@ fun checkSql(name: string, ok: bool): void {
     if (!ok) { println("FAIL $name"); failures += 1 }
 }
 
-fun main: int {
+trusted fun main: int {
     val attack = "x'); DROP TABLE abla_checked_sql; --"
     val none: string? = null
     val statement = $sql("SELECT ${attack}::text AS value, ${none}::text AS optional, ${sqlInt8Text("9223372036854775807")}::bigint::text AS large")

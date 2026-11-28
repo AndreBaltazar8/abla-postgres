@@ -32,6 +32,19 @@ import "abla/sys/linux/process"
 import "./crypto.ab"
 import "abla/crypto"
 
+// Calls on descriptors this pool's slots own. Since ablac's descriptor capabilities (#1310, warn from 0.2.80), only trusted
+// code passes a descriptor number to abla/sys or wraps one in a TcpConnection.
+private trusted fun pgAsyncClose(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
+private trusted fun pgAsyncPendingError(descriptor: int): int = linuxSocketPendingError(descriptor)
+private trusted fun pgAsyncReceive(descriptor: int, capacity: int, var result: SocketReceiveResult): void =
+    linuxTcpReceiveDescriptor(descriptor, capacity, result)
+private trusted fun pgAsyncWriteCompact(descriptor: int, output: string, offset: int): SocketWriteResult {
+    var connection = TcpConnection(descriptor)
+    val result = connection.writeCompact(output, offset)
+    connection.descriptor = -1
+    result
+}
+
 class PgPoolOptions(
     val size: int = 8,
     val queryTimeoutMilliseconds: int = 15000,
@@ -130,7 +143,7 @@ resource class PgPool(
         while (slot < this.connStates.size) {
             if (this.connDescriptors[slot] >= 0) {
                 if(this.connTls[slot]!=0) pgTlsAdded[0].close(this.connTls[slot])
-                else linuxTcpCloseDescriptor(this.connDescriptors[slot])
+                else pgAsyncClose(this.connDescriptors[slot])
                 this.connTls[slot]=0
                 this.connDescriptors[slot] = -1
             }
@@ -282,7 +295,7 @@ fun pgAsyncPercentDecode(value: string): string {
 
 fun pgAsyncConnect(address: string, port: int): int = linuxTcpConnectStart(address, port)
 
-fun pgAsyncSocketError(descriptor: int): int = linuxSocketPendingError(descriptor)
+fun pgAsyncSocketError(descriptor: int): int = pgAsyncPendingError(descriptor)
 
 fun pgAsyncResolve(host: string): string {
     val numeric = linuxIpv4Octets(host)
@@ -394,7 +407,7 @@ fun PgPool.closeConnection(slot: int, error: string): void {
         this.poller.unwatchDescriptor(descriptor)
         if (descriptor < this.routes.size) this.routes[descriptor] = -1
         if(this.connTls[slot]!=0) pgTlsAdded[0].close(this.connTls[slot])
-        else linuxTcpCloseDescriptor(descriptor)
+        else pgAsyncClose(descriptor)
         this.connTls[slot]=0
         this.connDescriptors[slot] = -1
     }
@@ -447,9 +460,7 @@ fun PgPool.writeReady(slot: int): void {
         } else this.interest(slot,result.status!=2)
         return
     }
-    var connection = TcpConnection(this.connDescriptors[slot])
-    val result = connection.writeCompact(output, offset)
-    connection.descriptor = -1
+    val result = pgAsyncWriteCompact(this.connDescriptors[slot], output, offset)
     if (result.written > 0) this.connOutputOffsets[slot] = offset + result.written
     if (result.status == "error" && result.errorCode != 11) {
         this.closeConnection(slot, "PostgreSQL write failed")
@@ -765,7 +776,7 @@ fun PgPool.readReady(slot: int): void {
         this.interest(slot,this.connOutputs[slot]!="" && this.connWriteInterest[slot])
         this.reader.status=if(result.status==1) result.written else if(result.status==2 || result.status==3) -11 else 0
         this.reader.text=result.text
-    } else linuxTcpReceiveDescriptor(this.connDescriptors[slot], 65536, this.reader)
+    } else pgAsyncReceive(this.connDescriptors[slot], 65536, this.reader)
     val status = this.reader.status
     val chunk = this.reader.text
     this.reader.text = ""
@@ -839,7 +850,7 @@ fun PgPool.socketReady(slot: int, readable: bool, writable: bool, failed: bool):
             // Read exactly the SSLRequest response, never extra plaintext that
             // could otherwise be mistaken for authenticated TLS data.
             val response=SocketReceiveResult("",0)
-            linuxTcpReceiveDescriptor(this.connDescriptors[slot],1,response)
+            pgAsyncReceive(this.connDescriptors[slot],1,response)
             val n=response.status
             val accepted=n==1 && response.text=="S"
             if(n==-11 || n==-4) return

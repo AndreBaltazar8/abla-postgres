@@ -65,7 +65,7 @@ fun timeoutChecks(config: PgConfig): int {
     0
 }
 
-fun main: int {
+trusted fun main: int {
     val octets: array<int> = []
     var octet = 0
     while (octet < 256) { octets.append(octet); octet = octet + 1 }

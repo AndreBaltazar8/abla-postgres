@@ -166,7 +166,7 @@ fun bridgeCommitReplyChecks(): void {
     return
 }
 
-fun coalescedNotificationChecks(): void {
+trusted fun coalescedNotificationChecks(): void {
     val parent=linuxProcessId()
     val ready="build/coalesced-notify-$parent.ready"
     val child=linuxCommand("/proc/$parent/exe").argument("coalesced-notify").argument("$parent").output(ready).start()

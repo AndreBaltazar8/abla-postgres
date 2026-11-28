@@ -10,6 +10,13 @@ import "abla/sys/linux/net"
 import "abla/sys/linux"
 import "abla/sys/linux/process"
 
+// Calls on the descriptor a session owns: since ablac's descriptor capabilities (#1310, warn from 0.2.80), only trusted code
+// passes a descriptor number to abla/sys or starts a TLS session over one.
+private trusted fun pgPureSetNonblocking(descriptor: int, enabled: bool): bool = linuxSocketSetNonblocking(descriptor, enabled)
+private trusted fun pgPureCloseDescriptor(descriptor: int): bool = linuxTcpCloseDescriptor(descriptor)
+private trusted fun pgPureSessionClient(descriptor: int, host: string, mode: int, rootCert: string): TlsSession =
+    tlsSessionClient(descriptor, host, mode, rootCert)
+
 // A session and what the blocking calls (send, receive) bound themselves by. The handle of a session is its descriptor plus
 // one, so that 0 can say "no TLS", and the table is the only owner of the descriptor until close.
 class PgPureEntry(var session: TlsSession, val handle: int, var timeoutMilliseconds: int)
@@ -35,11 +42,11 @@ private fun pgPureStatus(status: int): int = if (status == 1 || status == 2 || s
 
 class PgPureTls(var reason: string) : PgTls {
     fun start(descriptor: int, host: string, mode: string, rootCert: string): int {
-        if (descriptor < 0 || !linuxSocketSetNonblocking(descriptor, true)) {
+        if (descriptor < 0 || !pgPureSetNonblocking(descriptor, true)) {
             this.reason = "the socket could not be made non-blocking"
             return 0
         }
-        val session = tlsSessionClient(descriptor, host, pgPureMode(mode), rootCert)
+        val session = pgPureSessionClient(descriptor, host, pgPureMode(mode), rootCert)
         if (!session.ok()) {
             this.reason = session.detail()
             return 0
@@ -90,7 +97,7 @@ class PgPureTls(var reason: string) : PgTls {
         if (healthy && offset == bytes.size) offset else -1
     }
     // As stdlib's tlsUpgrade, which always checks the name: what is checked follows the mode.
-    fun upgrade(var connection: TcpConnection, host: string, mode: string, rootCert: string, timeoutMilliseconds: int): int {
+    trusted fun upgrade(var connection: TcpConnection, host: string, mode: string, rootCert: string, timeoutMilliseconds: int): int {
         val handle = this.start(connection.descriptor, host, mode, rootCert)
         if (handle == 0) {
             connection.close()
@@ -164,7 +171,7 @@ class PgPureTls(var reason: string) : PgTls {
         if (at < 0) return
         val entry = pgPureSessions.takeAt(at)
         entry.session.close()
-        linuxTcpCloseDescriptor(entry.session.descriptor())
+        pgPureCloseDescriptor(entry.session.descriptor())
         return
     }
 }

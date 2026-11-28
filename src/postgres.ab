@@ -13,6 +13,16 @@ import "abla/unsafe/memory"
 import "abla/crypto"
 import "abla/sys/linux"
 
+// The session bridge (pgSessionQuery, pgSessionPipeline) adopts a descriptor its caller owns and hands it back. Since
+// ablac's descriptor capabilities (#1310, warn from 0.2.80), only trusted code wraps a descriptor number or writes a
+// connection's descriptor, and only trusted code passes one to abla/sys.
+private trusted fun pgTcpConnection(descriptor: int): TcpConnection = TcpConnection(descriptor)
+private trusted fun pgForgetConnection(var client: PgClient): void {
+    client.stream.connection.descriptor = -1
+    return
+}
+private trusted fun pgSetNonblocking(descriptor: int, enabled: bool): bool = linuxSocketSetNonblocking(descriptor, enabled)
+
 class PgConfig(
     val host: string,
     val port: int,
@@ -233,7 +243,7 @@ class PgSessionResult(
     val result: PgResult
 )
 
-fun pgDisconnectedStream(): PgStream = PgStream(TcpConnection(-1), "", 0)
+fun pgDisconnectedStream(): PgStream = PgStream(pgTcpConnection(-1), "", 0)
 
 fun pgClient(config: PgConfig): PgClient = PgClient(config, pgDisconnectedStream(), false)
 
@@ -384,7 +394,7 @@ fun PgStream.sendWithin(bytes: string, deadline: int): int {
     if(deadline<=0) return this.send(bytes)
     if(this.tls!=0) return pgTlsAdded[0].sendUntil(this.tls,bytes,deadline)
     val descriptor=this.connection.descriptor
-    if(descriptor<0 || !linuxSocketSetNonblocking(descriptor,true)) return -1
+    if(descriptor<0 || !pgSetNonblocking(descriptor,true)) return -1
     var offset=0
     var healthy=true
     while(healthy && offset<bytes.size && linuxMonotonicMilliseconds()<deadline) {
@@ -400,7 +410,7 @@ fun PgStream.sendWithin(bytes: string, deadline: int): int {
             }
         }
     }
-    linuxSocketSetNonblocking(descriptor,false)
+    pgSetNonblocking(descriptor,false)
     if(healthy && offset==bytes.size) offset else -1
 }
 
@@ -1368,8 +1378,8 @@ fun pgSessionQuery(
     val buffered = state.buffered
     val client = PgClient(
         config,
-        if (descriptor >= pgSessionTls) PgStream(TcpConnection(-1), buffered, descriptor - pgSessionTls)
-        else PgStream(TcpConnection(descriptor), buffered, 0),
+        if (descriptor >= pgSessionTls) PgStream(pgTcpConnection(-1), buffered, descriptor - pgSessionTls)
+        else PgStream(pgTcpConnection(descriptor), buffered, 0),
         descriptor >= 0,
         state.transactionState
     )
@@ -1379,7 +1389,7 @@ fun pgSessionQuery(
     // The scalar session bridge transfers descriptor ownership back to the
     // caller. Prevent structural cleanup of the temporary client from closing
     // the reusable socket as this function returns.
-    client.stream.connection.descriptor = -1
+    pgForgetConnection(client)
     PgSessionResult(
         PgSessionState(nextDescriptor,nextBuffered,client.transactionState),
         result
@@ -1398,15 +1408,15 @@ fun pgSessionPipeline(
     val descriptor = state.descriptor
     val client = PgClient(
         config,
-        if (descriptor >= pgSessionTls) PgStream(TcpConnection(-1), state.buffered, descriptor - pgSessionTls)
-        else PgStream(TcpConnection(descriptor), state.buffered, 0),
+        if (descriptor >= pgSessionTls) PgStream(pgTcpConnection(-1), state.buffered, descriptor - pgSessionTls)
+        else PgStream(pgTcpConnection(descriptor), state.buffered, 0),
         descriptor >= 0,
         state.transactionState
     )
     val result = client.pipeline(statements, parameters, timeoutMilliseconds)
     val nextDescriptor = if (client.stream.tls != 0) pgSessionTls + client.stream.tls else client.stream.connection.descriptor
     val nextBuffered = client.stream.buffered
-    client.stream.connection.descriptor = -1
+    pgForgetConnection(client)
     PgSessionResult(PgSessionState(nextDescriptor,nextBuffered,client.transactionState), result)
 }
 
