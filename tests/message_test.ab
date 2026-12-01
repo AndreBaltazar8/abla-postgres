@@ -1,0 +1,268 @@
+import "../src/postgres.ab"
+import "../src/async.ab"
+import "abla/io"
+import "abla/fs"
+import "abla/process/time"
+import "abla/sys/linux/net"
+import "abla/sys/linux"
+import "abla/sys/linux/process"
+import "abla/text"
+
+// Backend messages that break the protocol (PostgreSQL's "Message Formats"): a DataRow whose values do not fill it exactly
+// or do not match the RowDescription before it, a RowDescription or CommandComplete cut short, a message length under 4,
+// and COPY, which the client does not speak. Each fails its query, in the blocking client and in the pool, rather than
+// giving rows whose values sit under other columns' names or waiting until the read timeout. Then a seeded run of random
+// changes to a good reply: a query that succeeds has as many values in every row as it has columns.
+// The server is this program run again as a child. A query's SQL names the reply: "SELECT case N" (or "fuzz N").
+
+fun message(kind: int, body: array<int>): string = pgTypedMessage(kind, body)
+
+fun columnsMessage(names: array<string>): string {
+    val body: array<int> = []
+    pgAppendU16(body, names.size)
+    for (name in names) {
+        pgAppendCString(body, name)
+        for (byte in 0 until 18) body.append(0)
+    }
+    message(84, body)
+}
+
+fun rowMessage(values: array<string>): string {
+    val body: array<int> = []
+    pgAppendU16(body, values.size)
+    for (value in values) {
+        pgAppendU32(body, value.size)
+        pgAppendText(body, value)
+    }
+    message(68, body)
+}
+
+fun bytesOf(text: string): array<int> {
+    val bytes: array<int> = []
+    for (byte in text) bytes.append(byte)
+    bytes
+}
+
+fun completeMessage(tag: string): string {
+    val body = bytesOf(tag)
+    body.append(0)
+    message(67, body)
+}
+
+val ready = pgTypedMessage(90, [73])
+val good = columnsMessage(["a", "b"]) + rowMessage(["one", "two"]) + rowMessage(["three", "four"]) + completeMessage("SELECT 2")
+
+// The reply to "SELECT case N": what the server writes after ParseComplete and BindComplete.
+fun reply(index: int): string {
+    val parsed = message(49, []) + message(50, [])
+    // 0: a good reply.
+    if (index == 0) return parsed + good + ready
+    // 1: a row of two values that says it has two but holds one.
+    if (index == 1) return parsed + columnsMessage(["a", "b"]) + message(68, [0, 2, 0, 0, 0, 1, 120]) + completeMessage("SELECT 1") + ready
+    // 2: a first value whose length runs past the row, then values that would land under the wrong names.
+    if (index == 2) return parsed + columnsMessage(["a", "b", "c"]) +
+        message(68, [0, 3, 0, 0, 1, 0, 120, 0, 0, 0, 1, 121, 0, 0, 0, 1, 122]) + completeMessage("SELECT 1") + ready
+    // 3: a length of -2 (only -1, NULL, is below zero).
+    if (index == 3) return parsed + columnsMessage(["a"]) + message(68, [0, 1, 255, 255, 255, 254]) + completeMessage("SELECT 1") + ready
+    // 4: bytes left over after the row's values.
+    if (index == 4) return parsed + columnsMessage(["a"]) + message(68, [0, 1, 0, 0, 0, 1, 120, 121]) + completeMessage("SELECT 1") + ready
+    // 5: three values under two columns.
+    if (index == 5) return parsed + columnsMessage(["a", "b"]) + rowMessage(["x", "y", "z"]) + completeMessage("SELECT 1") + ready
+    // 6: a RowDescription whose second field is cut short.
+    if (index == 6) return parsed + message(84, [0, 2, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 98, 0, 0, 0]) +
+        rowMessage(["x", "y"]) + completeMessage("SELECT 1") + ready
+    // 7: a DataRow with no RowDescription before it.
+    if (index == 7) return parsed + rowMessage(["x"]) + completeMessage("SELECT 1") + ready
+    // 8: a CommandComplete without its closing NUL.
+    if (index == 8) return parsed + good.slice(0, good.size - completeMessage("SELECT 2").size) + message(67, bytesOf("SELECT 2")) + ready
+    // 9: a message length under 4.
+    if (index == 9) return parsed + "D\x00\x00\x00\x02" + ready
+    // 10: COPY FROM STDIN (CopyInResponse); the server answers the client's CopyFail as PostgreSQL does, in handle().
+    if (index == 10) return parsed + message(71, [0, 0, 1, 0, 0])
+    // 11: COPY TO STDOUT (CopyOutResponse, CopyData, CopyDone).
+    if (index == 11) return parsed + message(72, [0, 0, 1, 0, 0]) + message(100, bytesOf("x\n")) + message(99, []) +
+        completeMessage("COPY 1") + ready
+    ""
+}
+
+val cases = 12
+
+// A good reply with one random change, from `seed`: a byte of a message's body set at random, a message's length made
+// one more or one less (its bytes unchanged), or the reply cut short and ended with ReadyForQuery.
+fun fuzzed(seed: int): string {
+    var state = seed * 2654435761 + 12345
+    var draws: array<int> = []
+    for (draw in 0 until 3) {
+        state = (state * 6364136223846793005 + 1442695040888963407)
+        draws.append((state >>> 33) & 2147483647)
+    }
+    val bytes = bytesOf(good)
+    val kind = draws[0] % 3
+    if (kind == 0) {
+        // A body byte: never a message's type byte or length, so the framing still holds.
+        var starts: array<int> = []
+        var at = 0
+        while (at < bytes.size) { starts.append(at); at = at + 1 + pgReadU32(good, at + 1) }
+        val which = starts[draws[1] % starts.size]
+        val total = 1 + pgReadU32(good, which + 1)
+        if (total > 5) bytes[which + 5 + draws[2] % (total - 5)] = draws[2] % 256
+    } else if (kind == 1) {
+        var starts: array<int> = []
+        var at = 0
+        while (at < bytes.size) { starts.append(at); at = at + 1 + pgReadU32(good, at + 1) }
+        val which = starts[draws[1] % starts.size]
+        val length = pgReadU32(good, which + 1) + (if (draws[2] % 2 == 0) 1 else -1)
+        bytes[which + 1] = (length >> 24) & 255
+        bytes[which + 2] = (length >> 16) & 255
+        bytes[which + 3] = (length >> 8) & 255
+        bytes[which + 4] = length & 255
+    } else return message(49, []) + message(50, []) + good.slice(0, draws[1] % good.size) + ready
+    message(49, []) + message(50, []) + pgBytes(bytes) + ready
+}
+
+// The number after `word ` in the client's bytes, or -1.
+fun caseIn(input: string, word: string): int {
+    val at = input.indexOf("SELECT $word ")
+    if (at < 0) return -1
+    var index = at + 8 + word.size
+    var value = 0
+    var digits = 0
+    while (index < input.size && input[index] >= 48 && input[index] <= 57) {
+        value = value * 10 + input[index] - 48
+        index = index + 1
+        digits = digits + 1
+    }
+    if (digits == 0) -1 else value
+}
+
+trusted fun handle(var peer: TcpConnection): void {
+    if (peer.readWithTimeoutResult(4096, 2000).bytes.size < 8) return
+    peer.write(pgTypedMessage(82, [0, 0, 0, 0]) + ready)
+    var open = true
+    while (open) {
+        val chunk = peer.readWithTimeoutResult(65536, 400).bytes
+        if (chunk.size == 0) open = false
+        else if (chunk[0] == 102) {
+            // CopyFail: PostgreSQL ends the COPY with an error, then is ready again.
+            val body: array<int> = [83]
+            pgAppendCString(body, "ERROR")
+            body.append(67)
+            pgAppendCString(body, "57014")
+            body.append(77)
+            pgAppendCString(body, "COPY from stdin failed")
+            body.append(0)
+            peer.write(message(69, body) + ready)
+        } else {
+            val index = caseIn(chunk, "case")
+            val seed = caseIn(chunk, "fuzz")
+            if (index >= 0) peer.write(reply(index))
+            else if (seed >= 0) peer.write(fuzzed(seed))
+            else open = false
+        }
+    }
+    peer.close()
+    return
+}
+
+trusted fun server(): int {
+    val listener = tcpListenAddress(Ipv4SocketAddress("127.0.0.1", 0))
+    if (listener.descriptor < 0) return 3
+    println("${listener.localPort()}")
+    while (true) {
+        var peer = listener.accept()
+        if (peer.descriptor < 0) return 4
+        handle(peer)
+    }
+    0
+}
+
+fun config(port: int): PgConfig = PgConfig("127.0.0.1", port, "test", "test", "", 500, 2000, "disable", "", "any")
+
+fun poolResult(var pool: PgPool, id: int): PgResult {
+    var result = PgResult(false, [], [], "", "no result")
+    var loops = 0
+    var found = false
+    while (!found && loops < 600) {
+        pool.step(10)
+        for (item in pool.takeResults()) if (item.id == id) { result = item.result; found = true }
+        loops = loops + 1
+    }
+    result
+}
+
+fun rowsFit(result: PgResult): bool {
+    for (row in result.rows) if (row.size != result.columns.size) return false
+    true
+}
+
+fun describe(result: PgResult): string =
+    "succeeded=${result.succeeded} columns=${result.columns.size} rows=${result.rows.size} error=${result.error}"
+
+trusted fun main: int {
+    if (linuxArgument(0) == "server") return server()
+    val parent = linuxProcessId()
+    val readyFile = "build/message-test-$parent.ready"
+    val child = linuxCommand("/proc/$parent/exe").argument("server").output(readyFile).start()
+    val readyDeadline = linuxMonotonicMilliseconds() + 3000
+    var port = 0
+    while (port <= 0 && linuxMonotonicMilliseconds() < readyDeadline) { port = pgInt(linuxReadFile(readyFile, 64).trim()); if (port <= 0) sleep(5) }
+    var failures = 0
+    if (port <= 0) failures = failures + 1
+    else {
+        for (index in 0 until cases) {
+            // The blocking client, closed before the pool connects (the server answers one connection at a time).
+            val client = pgClient(config(port))
+            val started = linuxMonotonicMilliseconds()
+            val result = client.query("SELECT case $index")
+            val elapsed = linuxMonotonicMilliseconds() - started
+            // After a good reply, and after a refused COPY, the connection is still in step: its next query is answered.
+            var after = PgResult(true, [], [], "", "")
+            if (index == 0 || index == 10 || index == 11) after = client.query("SELECT case 0")
+            client.close()
+            // The same reply through the pool.
+            var pool = pgPool(config(port), PgPoolOptions(1, 1000, 200))
+            val pooled = poolResult(pool, pool.query("SELECT case $index"))
+            if (index == 0) {
+                val fine = result.succeeded && result.rows.size == 2 && result.first("b") == "two" && result.command == "SELECT 2" &&
+                    pooled.succeeded && pooled.rows.size == 2 && pooled.first("b") == "two"
+                if (!fine) { println("FAIL case 0: ${describe(result)}; pool ${describe(pooled)}"); failures = failures + 1 }
+            } else {
+                if (result.succeeded || pooled.succeeded) {
+                    println("FAIL case $index accepted: ${describe(result)}; pool ${describe(pooled)}")
+                    failures = failures + 1
+                }
+                // Refused at once, never by waiting out the 2 s read limit.
+                if (elapsed > 1500 || result.error.contains("Timed out") || pooled.error.contains("Timed out")) {
+                    println("FAIL case $index took $elapsed ms: ${result.error}; pool ${pooled.error}")
+                    failures = failures + 1
+                }
+                if ((index == 10 || index == 11) && (!result.error.contains("COPY") || !pooled.error.contains("COPY"))) {
+                    println("FAIL case $index does not say COPY: ${result.error}; pool ${pooled.error}")
+                    failures = failures + 1
+                }
+            }
+            if ((index == 0 || index == 10 || index == 11) && (!after.succeeded || after.first("a") != "one")) {
+                println("FAIL after case $index: ${describe(after)}")
+                failures = failures + 1
+            }
+        }
+        var accepted = 0
+        var refused = 0
+        for (seed in 0 until 300) {
+            val client = pgClient(config(port))
+            val result = client.query("SELECT fuzz $seed")
+            client.close()
+            if (result.succeeded) accepted = accepted + 1 else refused = refused + 1
+            if (result.succeeded && !rowsFit(result)) {
+                println("FAIL fuzz $seed: a row that does not fit the columns: ${describe(result)}")
+                failures = failures + 1
+            }
+        }
+        println("fuzz: $accepted accepted, $refused refused")
+    }
+    linuxSyscall2(62, child.process, 9)
+    linuxWaitProcess(child.process)
+    Path(readyFile).remove()
+    if (failures == 0) println("ok messages")
+    if (failures == 0) 0 else 1
+}

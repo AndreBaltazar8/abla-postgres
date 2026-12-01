@@ -687,7 +687,12 @@ fun PgPool.handleTarget(slot: int, kind: int, body: string): void {
             this.closeConnection(slot, "PostgreSQL returned more than ${this.config.maximumResultBytes} bytes of rows (PgConfig.maximumResultBytes)")
             return
         }
-        this.connRows[slot].append(pgParseRow(body))
+        val row = pgReadRow(body)
+        if (!row.ok) {
+            this.closeConnection(slot, PG_MALFORMED_ROW)
+            return
+        }
+        this.connRows[slot].append(row.values)
     }
     else if (kind == 90) {
         val rows = this.connRows[slot]
@@ -707,16 +712,45 @@ fun PgPool.handleQueryMessage(slot: int, kind: int, body: string): void {
             this.connSqlStates[slot] = pgErrorSqlState(body)
         }
     } else if (kind == 84 && this.connErrors[slot] == "") {
-        this.connColumns[slot] = pgParseColumns(body)
+        val described = pgReadColumns(body)
+        if (!described.ok) {
+            this.closeConnection(slot, PG_MALFORMED_COLUMNS)
+            return
+        }
+        this.connColumns[slot] = described.names
     } else if (kind == 68 && this.connErrors[slot] == "") {
         this.connResultBytes[slot] = this.connResultBytes[slot] + body.size
         if (this.connResultBytes[slot] > this.config.maximumResultBytes) {
             this.closeConnection(slot, "PostgreSQL returned more than ${this.config.maximumResultBytes} bytes of rows (PgConfig.maximumResultBytes): read the result in pieces")
             return
         }
-        this.connRows[slot].append(pgParseRow(body))
-    } else if (kind == 67 && body.size > 0 && this.connErrors[slot] == "") {
-        this.connCommands[slot] = body.slice(0, body.size - 1)
+        val row = pgReadRow(body)
+        // A DataRow's values follow the RowDescription before it, one each: anything else is out of step.
+        if (!row.ok || row.values.size != this.connColumns[slot].size) {
+            this.closeConnection(slot, PG_MALFORMED_ROW)
+            return
+        }
+        this.connRows[slot].append(row.values)
+    } else if (kind == 67 && this.connErrors[slot] == "") {
+        val tag = pgCommandTag(body)
+        if (tag == "") {
+            this.closeConnection(slot, PG_MALFORMED_COMPLETE)
+            return
+        }
+        this.connCommands[slot] = tag
+    } else if (kind == 71) {
+        // COPY FROM STDIN: refuse it with CopyFail, then read PostgreSQL's error and ReadyForQuery as for any failed statement.
+        if (this.connErrors[slot] == "") this.connErrors[slot] = PG_COPY_IN_REFUSED
+        // The pool's operations are the extended protocol, never a simple Query (type byte Q).
+        val op = this.connOps[slot]
+        val extended = op < 0 || this.opPayloads[op].size == 0 || this.opPayloads[op][0] != 81
+        this.queueOutput(slot, pgCopyFailMessage(extended))
+    } else if (kind == 72) {
+        // COPY TO STDOUT: its CopyData and CopyDone pass unread, then CommandComplete and ReadyForQuery.
+        if (this.connErrors[slot] == "") this.connErrors[slot] = PG_COPY_OUT_REFUSED
+    } else if (kind == 87) {
+        this.closeConnection(slot, PG_COPY_BOTH_REFUSED)
+        return
     } else if (kind == 90) {
         if (body.size != 1 || (body[0] != 73 && body[0] != 84 && body[0] != 69)) {
             this.closeConnection(slot,"PostgreSQL sent an invalid transaction state")

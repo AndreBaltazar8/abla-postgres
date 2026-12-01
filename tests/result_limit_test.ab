@@ -24,7 +24,8 @@ trusted fun server(): int {
     val listener=tcpListenAddress(Ipv4SocketAddress("127.0.0.1",0))
     if(listener.descriptor<0) return 3
     println("${listener.localPort()}")
-    val rows=dataRow(1024).repeat(100)
+    // A RowDescription of one text column (x), then the rows: a DataRow's values follow the description before it.
+    val rows=pgTypedMessage(84,[0,1,120,0,0,0,0,0,0,0,0,0,0,25,255,255,255,255,255,255,0,0])+dataRow(1024).repeat(100)
     val complete=pgTypedMessage(67,[83,69,76,69,67,84,32,49,48,48,0])
     val ready=pgTypedMessage(90,[73])
     for(connection in 0 until 4) {

@@ -1,5 +1,6 @@
 import "abla/text"
 import "../src/postgres.ab"
+import "../src/async.ab"
 import "abla/io"
 import "abla/process/time"
 import "abla/sys/linux/net"
@@ -65,6 +66,54 @@ fun timeoutChecks(config: PgConfig): int {
     0
 }
 
+fun poolResult(var pool: PgPool, id: int): PgResult {
+    var result = PgResult(false, [], [], "", "no result")
+    var loops = 0
+    var found = false
+    while (!found && loops < 1000) {
+        pool.step(10)
+        for (item in pool.takeResults()) if (item.id == id) { result = item.result; found = true }
+        loops = loops + 1
+    }
+    result
+}
+
+// COPY, which the client does not speak, fails its query with a reason, and the same connection then answers the next
+// one: FROM STDIN is ended with CopyFail, TO STDOUT's data is passed over. In the blocking client and in the pool.
+fun copyChecks(config: PgConfig): int {
+    // A short read limit: a refusal that waited for it (and reconnected) would not be in step, only lucky.
+    val client = pgClient(withReadTimeout(config, 3000))
+    // Connected and signed in first (SCRAM takes a while of its own), so the times below are the COPY's alone.
+    if (!client.query("SELECT 1", []).succeeded) { eprintln("copy checks: no connection"); return 131 }
+    var started = monotonicMilliseconds()
+    val copyIn = client.query("COPY abla_probe FROM STDIN", [])
+    if (copyIn.succeeded || !copyIn.error.contains("COPY FROM STDIN")) { eprintln("copy in: ${copyIn.error}"); return 120 }
+    if (monotonicMilliseconds() - started > 1500) { eprintln("copy in took ${monotonicMilliseconds() - started} ms"); return 127 }
+    // The simple-query form (script): CopyFail alone, no Sync.
+    started = monotonicMilliseconds()
+    val scripted = client.script("COPY abla_probe FROM STDIN")
+    if (scripted.succeeded || !scripted.error.contains("COPY FROM STDIN")) { eprintln("script copy in: ${scripted.error}"); return 128 }
+    if (monotonicMilliseconds() - started > 1500) { eprintln("script copy in took ${monotonicMilliseconds() - started} ms"); return 129 }
+    val afterIn = client.query("SELECT 'after copy in' AS state", [])
+    if (!afterIn.succeeded || afterIn.first("state") != "after copy in") { eprintln("after copy in: ${afterIn.error}"); return 121 }
+    val copyOut = client.query("COPY (SELECT 1) TO STDOUT", [])
+    if (copyOut.succeeded || !copyOut.error.contains("COPY TO STDOUT")) { eprintln("copy out: ${copyOut.error}"); return 122 }
+    val afterOut = client.query("SELECT 'after copy out' AS state", [])
+    if (!afterOut.succeeded || afterOut.first("state") != "after copy out") { eprintln("after copy out: ${afterOut.error}"); return 123 }
+    client.close()
+    var pool = pgPool(config, PgPoolOptions(1, 8000, 3000))
+    if (!poolResult(pool, pool.query("SELECT 1")).succeeded) { eprintln("copy checks: no pool connection"); return 132 }
+    started = monotonicMilliseconds()
+    val pooledIn = poolResult(pool, pool.query("COPY abla_probe FROM STDIN", [], 0, 3000))
+    if (monotonicMilliseconds() - started > 1500) { eprintln("pool copy in took ${monotonicMilliseconds() - started} ms: ${pooledIn.error}"); return 130 }
+    val pooledOut = poolResult(pool, pool.query("COPY (SELECT 1) TO STDOUT"))
+    val pooledAfter = poolResult(pool, pool.query("SELECT 'pool after copy' AS state"))
+    if (pooledIn.succeeded || !pooledIn.error.contains("COPY FROM STDIN")) { eprintln("pool copy in: ${pooledIn.error}"); return 124 }
+    if (pooledOut.succeeded || !pooledOut.error.contains("COPY TO STDOUT")) { eprintln("pool copy out: ${pooledOut.error}"); return 125 }
+    if (!pooledAfter.succeeded || pooledAfter.first("state") != "pool after copy") { eprintln("pool after copy: ${pooledAfter.error}"); return 126 }
+    0
+}
+
 trusted fun main: int {
     val octets: array<int> = []
     var octet = 0
@@ -105,6 +154,8 @@ trusted fun main: int {
     val reusableDescriptor = secondSession.state.descriptor
     val sessionConnection = TcpConnection(reusableDescriptor)
     sessionConnection.close()
+    val copying = copyChecks(config)
+    if (copying != 0) return copying
     val timing = timeoutChecks(config)
     if (timing != 0) return timing
     if (!created.succeeded) {

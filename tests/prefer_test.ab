@@ -31,7 +31,7 @@ trusted fun server(mode: string): int {
                 if(mode=="trust") {
                     peer.write(pgTypedMessage(82,[0,0,0,0])+ready)
                     if(peer.readWithTimeoutResult(65536,2000).bytes.size>0)
-                        peer.write(pgTypedMessage(84,[0,1,120,0,0,0,0,0,0,0,0,0,0,25,255,255,255,255,0,0])+pgTypedMessage(68,[0,1,0,0,0,1,49])+pgTypedMessage(67,[83,69,76,69,67,84,32,49,0])+ready)
+                        peer.write(pgTypedMessage(84,[0,1,120,0,0,0,0,0,0,0,0,0,0,25,255,255,255,255,255,255,0,0])+pgTypedMessage(68,[0,1,0,0,0,1,49])+pgTypedMessage(67,[83,69,76,69,67,84,32,49,0])+ready)
                 } else {
                     if(mode=="md5") peer.write(pgTypedMessage(82,[0,0,0,5,1,2,3,4]))
                     else peer.write(pgTypedMessage(82,[0,0,0,3]))

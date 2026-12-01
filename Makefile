@@ -27,6 +27,8 @@ check:
 	build/prefer-test
 	$(COMPILER) build tests/pool_cache_test.ab -o build/pool-cache-test --fast --no-cache
 	build/pool-cache-test
+	$(COMPILER) build tests/message_test.ab -o build/message-test --fast --no-cache
+	build/message-test
 
 test:
 	./tools/test-postgres.sh
