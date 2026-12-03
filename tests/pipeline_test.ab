@@ -178,6 +178,18 @@ fun realChecks(): void {
     val tagged=client.pipeline(["SELECT set_config('abla.request_id',$1,false)","SELECT current_setting('abla.request_id') AS id"],[[pgText("r-1")],[]])
     check(tagged.succeeded && tagged.first("id")=="r-1" && tagged.columns.size==1 && client.transactionState==pgTransactionIdle,"a setting made earlier in the pipeline holds for the statement after it")
 
+    // A COPY FROM STDIN with a statement after it in the pipeline: PostgreSQL meets the next statement's messages in copy-in,
+    // fails the COPY and skips to the pipeline's Sync, while the client refuses the COPY with CopyFail and a Sync of its own.
+    // The connection must answer the queries after it in step (no ReadyForQuery left over for the next one to read).
+    check(admin.script("CREATE TABLE IF NOT EXISTS abla_pipeline_copy(v int)").succeeded,"private COPY table")
+    val copied=client.pipeline(["COPY abla_pipeline_copy FROM STDIN","SELECT 3 AS three"],[[],[]])
+    check(!copied.succeeded && copied.error.contains("COPY"),"a COPY FROM STDIN in a pipeline is refused: ${copied.error}")
+    val after=client.query("SELECT 4 AS four")
+    check(after.succeeded && after.first("four")=="4","the next query after it is answered in step: ${after.error} ${after.first("four")}")
+    val later=client.query("SELECT 5 AS five")
+    check(later.succeeded && later.first("five")=="5" && client.transactionState==pgTransactionIdle,"and the one after that: ${later.error} ${later.first("five")}")
+    admin.script("DROP TABLE abla_pipeline_copy")
+
     var state=PgSessionState()
     val bridged=pgSessionPipeline(config,state,["BEGIN","SELECT 5 AS five"],[[],[]])
     state=bridged.state

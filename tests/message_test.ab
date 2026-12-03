@@ -82,10 +82,25 @@ fun reply(index: int): string {
     // 11: COPY TO STDOUT (CopyOutResponse, CopyData, CopyDone).
     if (index == 11) return parsed + message(72, [0, 0, 1, 0, 0]) + message(100, bytesOf("x\n")) + message(99, []) +
         completeMessage("COPY 1") + ready
+    // 12: COPY TO STDOUT whose CopyData pass maximumResultBytes (1000 bytes in copyLimited): counted with rows, it is closed.
+    if (index == 12) {
+        var data = ""
+        for (part in 0 until 3) data = data + message(100, bytesOf("y".repeat(600)))
+        return parsed + message(72, [0, 0, 1, 0, 0]) + data + message(99, []) + completeMessage("COPY 3") + ready
+    }
     ""
 }
 
-val cases = 12
+val cases = 13
+
+// The reply to a pool's probe of a read-write target (SHOW transaction_read_only): a RowDescription of two columns and a DataRow of one,
+// "off". Its width does not match: the candidate is refused, never taken as writable.
+fun probeReply(): string =
+    message(49, []) + message(50, []) + columnsMessage(["transaction_read_only", "extra"]) + rowMessage(["off"]) +
+        completeMessage("SHOW") + ready
+
+fun copyLimited(port: int): PgConfig =
+    PgConfig("127.0.0.1", port, "test", "test", "", 500, 2000, "disable", "", "any", maximumResultBytes = 1000)
 
 // A good reply with one random change, from `seed`: a byte of a message's body set at random, a message's length made
 // one more or one less (its bytes unchanged), or the reply cut short and ended with ReadyForQuery.
@@ -155,7 +170,8 @@ trusted fun handle(var peer: TcpConnection): void {
         } else {
             val index = caseIn(chunk, "case")
             val seed = caseIn(chunk, "fuzz")
-            if (index >= 0) peer.write(reply(index))
+            if (chunk.contains("transaction_read_only")) peer.write(probeReply())
+            else if (index >= 0) peer.write(reply(index))
             else if (seed >= 0) peer.write(fuzzed(seed))
             else open = false
         }
@@ -211,7 +227,8 @@ trusted fun main: int {
     else {
         for (index in 0 until cases) {
             // The blocking client, closed before the pool connects (the server answers one connection at a time).
-            val client = pgClient(config(port))
+            val settings = if (index == 12) copyLimited(port) else config(port)
+            val client = pgClient(settings)
             val started = linuxMonotonicMilliseconds()
             val result = client.query("SELECT case $index")
             val elapsed = linuxMonotonicMilliseconds() - started
@@ -220,7 +237,7 @@ trusted fun main: int {
             if (index == 0 || index == 10 || index == 11) after = client.query("SELECT case 0")
             client.close()
             // The same reply through the pool.
-            var pool = pgPool(config(port), PgPoolOptions(1, 1000, 200))
+            var pool = pgPool(settings, PgPoolOptions(1, 1000, 200))
             val pooled = poolResult(pool, pool.query("SELECT case $index"))
             if (index == 0) {
                 val fine = result.succeeded && result.rows.size == 2 && result.first("b") == "two" && result.command == "SELECT 2" &&
@@ -240,11 +257,23 @@ trusted fun main: int {
                     println("FAIL case $index does not say COPY: ${result.error}; pool ${pooled.error}")
                     failures = failures + 1
                 }
+                // COPY data past maximumResultBytes is refused as that, not read without a cap.
+                if (index == 12 && (!result.error.contains("bytes of COPY data") || !pooled.error.contains("bytes of COPY data"))) {
+                    println("FAIL case 12 not refused at maximumResultBytes: ${result.error}; pool ${pooled.error}")
+                    failures = failures + 1
+                }
             }
             if ((index == 0 || index == 10 || index == 11) && (!after.succeeded || after.first("a") != "one")) {
                 println("FAIL after case $index: ${describe(after)}")
                 failures = failures + 1
             }
+        }
+        // A read-write pool probes its candidate: a probe row that does not fit its RowDescription refuses the candidate.
+        var probing = pgPool(PgConfig("127.0.0.1", port, "test", "test", "", 500, 2000, "disable", "", "read-write"), PgPoolOptions(1, 1000, 200))
+        val probed = poolResult(probing, probing.query("SELECT case 0"))
+        if (probed.succeeded) {
+            println("FAIL a probe row of one value under two columns was taken as writable: ${describe(probed)}")
+            failures = failures + 1
         }
         var accepted = 0
         var refused = 0

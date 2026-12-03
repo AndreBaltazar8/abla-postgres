@@ -1392,6 +1392,8 @@ private fun PgClient.exchange(request: string, replyTimeout: int, control: int, 
             if (completed < statements) { columns.clear(); rows.clear() }
         } else if (message.kind == 71) {
             // COPY FROM STDIN: refuse it with CopyFail, then read PostgreSQL's error and ReadyForQuery as for any failed statement.
+            // A pipeline with statements after the COPY (and its one Sync) stays in step too: PostgreSQL 16 answers one
+            // ReadyForQuery for it and the queries after it are answered as theirs (tests/pipeline_test.ab, against a real server).
             if (error == "") error = PG_COPY_IN_REFUSED
             // A simple Query (script) starts with its type byte Q; everything else here is the extended protocol.
             val extended = request.size == 0 || request[0] != 81
@@ -1399,6 +1401,15 @@ private fun PgClient.exchange(request: string, replyTimeout: int, control: int, 
         } else if (message.kind == 72) {
             // COPY TO STDOUT: its CopyData and CopyDone pass unread, then CommandComplete and ReadyForQuery.
             if (error == "") error = PG_COPY_OUT_REFUSED
+        } else if (message.kind == 100) {
+            // CopyData of a COPY TO STDOUT, unread but counted with the rows: past maximumResultBytes the connection is closed,
+            // as for rows, rather than reading a COPY without end.
+            resultBytes = resultBytes + message.body.size
+            if (resultBytes > this.config.maximumResultBytes) {
+                error = "PostgreSQL sent more than ${this.config.maximumResultBytes} bytes of COPY data (PgConfig.maximumResultBytes), which abla-postgres does not support"
+                rows.clear()
+                transportFailed = true
+            }
         } else if (message.kind == 87) {
             if (error == "") error = PG_COPY_BOTH_REFUSED
             transportFailed = true

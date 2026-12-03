@@ -680,6 +680,15 @@ fun PgPool.targetReady(slot: int): void {
 
 fun PgPool.handleTarget(slot: int, kind: int, body: string): void {
     if (kind == 69) this.connErrors[slot] = pgErrorMessage(body)
+    else if (kind == 84) {
+        // The probe's RowDescription, whose width each DataRow after it must have, as a query's.
+        val described = pgReadColumns(body)
+        if (!described.ok) {
+            this.closeConnection(slot, PG_MALFORMED_COLUMNS)
+            return
+        }
+        this.connColumns[slot] = described.names
+    }
     else if (kind == 68) {
         // The probe answers one row; a server that sends more past maximumResultBytes is closed as a query would be.
         this.connResultBytes[slot] = this.connResultBytes[slot] + body.size
@@ -688,7 +697,7 @@ fun PgPool.handleTarget(slot: int, kind: int, body: string): void {
             return
         }
         val row = pgReadRow(body)
-        if (!row.ok) {
+        if (!row.ok || row.values.size != this.connColumns[slot].size) {
             this.closeConnection(slot, PG_MALFORMED_ROW)
             return
         }
@@ -696,6 +705,7 @@ fun PgPool.handleTarget(slot: int, kind: int, body: string): void {
     }
     else if (kind == 90) {
         val rows = this.connRows[slot]
+        this.connColumns[slot] = []
         val writable = this.connErrors[slot] == "" && body.size == 1 && body[0] == 73 && rows.size == 1 && rows[0].size == 1 && !rows[0][0].isNull && rows[0][0].value == "off"
         this.connRows[slot] = []
         this.connResultBytes[slot] = 0
@@ -741,13 +751,18 @@ fun PgPool.handleQueryMessage(slot: int, kind: int, body: string): void {
     } else if (kind == 71) {
         // COPY FROM STDIN: refuse it with CopyFail, then read PostgreSQL's error and ReadyForQuery as for any failed statement.
         if (this.connErrors[slot] == "") this.connErrors[slot] = PG_COPY_IN_REFUSED
-        // The pool's operations are the extended protocol, never a simple Query (type byte Q).
-        val op = this.connOps[slot]
-        val extended = op < 0 || this.opPayloads[op].size == 0 || this.opPayloads[op][0] != 81
-        this.queueOutput(slot, pgCopyFailMessage(extended))
+        // The pool's operations are the extended protocol, never a simple Query: the CopyFail takes its Sync.
+        this.queueOutput(slot, pgCopyFailMessage(true))
     } else if (kind == 72) {
         // COPY TO STDOUT: its CopyData and CopyDone pass unread, then CommandComplete and ReadyForQuery.
         if (this.connErrors[slot] == "") this.connErrors[slot] = PG_COPY_OUT_REFUSED
+    } else if (kind == 100) {
+        // CopyData of a COPY TO STDOUT, unread but counted with the rows: past maximumResultBytes the connection is closed.
+        this.connResultBytes[slot] = this.connResultBytes[slot] + body.size
+        if (this.connResultBytes[slot] > this.config.maximumResultBytes) {
+            this.closeConnection(slot, "PostgreSQL sent more than ${this.config.maximumResultBytes} bytes of COPY data (PgConfig.maximumResultBytes), which abla-postgres does not support")
+            return
+        }
     } else if (kind == 87) {
         this.closeConnection(slot, PG_COPY_BOTH_REFUSED)
         return
