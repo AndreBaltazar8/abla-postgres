@@ -7,7 +7,6 @@
 import "postgres.ab"
 import "abla/tls/pure"
 import "abla/sys/linux/net"
-import "abla/sys/linux"
 import "abla/sys/linux/process"
 
 // Calls on the descriptor a session owns: since ablac's descriptor capabilities (#1310, warn from 0.2.80), only trusted code
