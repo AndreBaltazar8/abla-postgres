@@ -1,3 +1,4 @@
+import "abla/integer"
 import "../src/postgres.ab"
 import "../src/async.ab"
 import "abla/io"
@@ -139,15 +140,10 @@ fun fuzzed(seed: int): string {
 fun caseIn(input: string, word: string): int {
     val at = input.indexOf("SELECT $word ")
     if (at < 0) return -1
-    var index = at + 8 + word.size
-    var value = 0
-    var digits = 0
-    while (index < input.size && input[index] >= 48 && input[index] <= 57) {
-        value = value * 10 + input[index] - 48
-        index = index + 1
-        digits = digits + 1
-    }
-    if (digits == 0) -1 else value
+    val begin = at + 8 + word.size
+    var end = begin
+    while (end < input.size && input[end] >= 48 && input[end] <= 57) end = end + 1
+    input.slice(begin, end).parseDigits() ?? -1
 }
 
 trusted fun handle(var peer: TcpConnection): void {
@@ -216,6 +212,9 @@ fun describe(result: PgResult): string =
 
 trusted fun main: int {
     if (linuxArgument(0) == "server") return server()
+    if (caseIn("SELECT test 18446744073709551617;", "test") != -1 ||
+        caseIn("SELECT test 001;", "test") != 1 ||
+        caseIn("SELECT test +1;", "test") != -1) return 5
     val parent = linuxProcessId()
     val readyFile = "build/message-test-$parent.ready"
     val child = linuxCommand("/proc/$parent/exe").argument("server").output(readyFile).start()

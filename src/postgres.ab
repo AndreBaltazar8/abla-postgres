@@ -3,6 +3,7 @@
 // The client deliberately uses the extended query protocol. Values are sent
 // separately from SQL text, so applications do not need to quote user input.
 
+import "abla/integer"
 import "abla/sys/linux/net"
 import "abla/sys/linux/process"
 import "abla/bytes"
@@ -274,36 +275,12 @@ fun pgSecretEnvironment(
 }
 
 fun pgParsePositiveInt(value: string, fallback: int): int {
-    var parsed = 0
-    var valid = value.size > 0
-    var index = 0
-    while (valid && index < value.size) {
-        val digit = value[index] - 48
-        if (digit < 0 || digit > 9) valid = false
-        else parsed = parsed * 10 + digit
-        index = index + 1
-    }
-    if (valid && parsed > 0) parsed else fallback
+    val parsed = value.parseDigits() ?? fallback
+    if (parsed > 0) parsed else fallback
 }
 
-fun pgInt(value: string, fallback: int = 0): int {
-    var parsed = 0
-    var sign = 1
-    var index = 0
-    var valid = value.size > 0
-    if (valid && value[0] == 45) {
-        sign = -1
-        index = 1
-        if (index == value.size) valid = false
-    }
-    while (valid && index < value.size) {
-        val digit = value[index] - 48
-        if (digit < 0 || digit > 9) valid = false
-        else parsed = parsed * 10 + digit
-        index = index + 1
-    }
-    if (valid) parsed * sign else fallback
-}
+fun pgInt(value: string, fallback: int = 0): int =
+    if (value.startsWith("-")) value.parseInt() ?? fallback else value.parseDigits() ?? fallback
 
 fun pgConfigFromEnvironment(): PgConfig = PgConfig(
     pgEnvironment("POSTGRES_HOST", "127.0.0.1"),

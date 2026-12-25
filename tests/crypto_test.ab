@@ -3,6 +3,10 @@ import "abla/crypto"
 import "abla/text"
 
 fun main: int {
+    // Overflow must take the same rejection path as malformed iteration counts.
+    if (pgCryptoPositiveInt("18446744073709551617") != 0 ||
+        pgCryptoPositiveInt("18446744073709555712") != 0 ||
+        pgCryptoPositiveInt("4096") != 4096) return 1
     val hmac = hmacSha256(
         "key",
         "The quick brown fox jumps over the lazy dog"

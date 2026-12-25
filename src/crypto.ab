@@ -1,6 +1,7 @@
 // PostgreSQL-specific SCRAM and legacy MD5 authentication framing. General
 // cryptographic algorithms live in the Abla standard library.
 
+import "abla/integer"
 import "abla/crypto"
 import "abla/sys/linux"
 import "abla/process/time"
@@ -59,18 +60,7 @@ fun pgScramAttribute(message: string, name: int): string {
     result
 }
 
-fun pgCryptoPositiveInt(value: string): int {
-    var result = 0
-    var valid = value.size > 0
-    var index = 0
-    while (valid && index < value.size) {
-        val digit = value[index] - 48
-        if (digit < 0 || digit > 9) valid = false
-        else result = result * 10 + digit
-        index = index + 1
-    }
-    if (valid && result > 0) result else 0
-}
+fun pgCryptoPositiveInt(value: string): int = value.parseDigits() ?? 0
 
 fun pgStartsWith(value: string, expected: string): bool {
     var matches = expected.size <= value.size

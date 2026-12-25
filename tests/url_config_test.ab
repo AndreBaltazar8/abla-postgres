@@ -17,6 +17,17 @@ fun check(name: string, ok: bool): void {
 }
 
 fun main: int {
+    check("overflowing setting", pgParsePositiveInt("18446744073709551617", 5432) == 5432)
+    check("positive settings only", pgParsePositiveInt("0", 5432) == 5432 &&
+        pgParsePositiveInt("0001", 5432) == 1)
+    check("signed overflow", pgInt("18446744073709551617", 99) == 99 &&
+        pgInt("-18446744073709551617", 99) == 99)
+    check("signed endpoints", pgInt("-9223372036854775808") == -9223372036854775807 - 1 &&
+        pgInt("9223372036854775807") == 9223372036854775807)
+    check("only pgInt takes a minus", pgInt("-7", 99) == -7 && pgParsePositiveInt("-7", 99) == 99)
+    for (text in ["", "+1", " 1", "1 "]) {
+        check("malformed setting", pgInt(text, 99) == 99 && pgParsePositiveInt(text, 99) == 99)
+    }
     val plain = pgConfigFromUrl("postgres://app:s%40cret@db.example:6543/shop")
     check("plain: host, port, database, user, password",
         plain.host == "db.example" && plain.port == 6543 && plain.database == "shop" && plain.user == "app" && plain.password == "s@cret")
