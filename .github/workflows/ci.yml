@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - uses: AndreBaltazar8/setup-abla@79a25cd8ad8ed3079678fefff33dbce6959b9734
         with:
-          version: '0.2.73'
+          version: '0.2.96'
       - name: Compile and run local protocol checks
         run: make check
       - name: PostgreSQL integration and SQL adapter
