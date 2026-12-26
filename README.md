@@ -46,6 +46,9 @@ The current release includes:
 
 ## Import
 
+For the GitHub import, review the locked socket helpers before granting
+`abla-postgres = ["trusted.native"]` under `[dependencyCompileCapabilities]` in your app’s `abla.toml`.
+
 `abla-postgres` is an Abla package whose entry point is `src/postgres.ab`.
 Once your project has locked the GitHub dependency, import it with:
 
