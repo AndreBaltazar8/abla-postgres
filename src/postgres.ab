@@ -1423,6 +1423,24 @@ private fun PgClient.exchange(request: string, replyTimeout: int, control: int, 
     // PostgreSQL sends ReadyForQuery after an ordinary SQL error. Drain through
     // it so the persistent connection stays protocol-aligned and reusable.
     while (!ready && !transportFailed) {
+        // Drain only complete DataRows already in this immutable buffer.
+        // Leave the first uncertain frame untouched for next() and the
+        // normal error path, including the ordering of result-limit errors.
+        if (deadline == 0 && error == "" && width >= 0) {
+            val input = this.stream.buffered
+            var at = 0
+            while (input.size - at >= 7 && input[at] == 68) {
+                val total = 1 + pgReadU32(input, at + 1)
+                if (total < 7 || total > pgLargestMessage || total > input.size - at ||
+                    resultBytes + (total - 5) >= this.config.maximumResultBytes) break
+                val row: array<PgValue> = []
+                if (!pgReadValues(input.slice(at + 5, at + total), row) || row.size != width) break
+                rows.append(row)
+                resultBytes += total - 5
+                at += total
+            }
+            if (at != 0) this.stream.buffered = input.slice(at, input.size)
+        }
         val message = this.stream.next(replyTimeout,deadline)
         if (!message.valid) {
             if (error == "") {

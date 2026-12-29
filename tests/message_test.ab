@@ -166,7 +166,9 @@ trusted fun handle(var peer: TcpConnection): void {
         } else {
             val index = caseIn(chunk, "case")
             val seed = caseIn(chunk, "fuzz")
+            val split = caseIn(chunk, "split")
             if (chunk.contains("transaction_read_only")) peer.write(probeReply())
+            else if (split >= 0) peer.write(good.slice(split, good.size) + ready)
             else if (index >= 0) peer.write(reply(index))
             else if (seed >= 0) peer.write(fuzzed(seed))
             else open = false
@@ -210,6 +212,61 @@ fun rowsFit(result: PgResult): bool {
 fun describe(result: PgResult): string =
     "succeeded=${result.succeeded} columns=${result.columns.size} rows=${result.rows.size} error=${result.error}"
 
+// Put the prefix in the receive buffer before asking the peer for the
+// suffix. TCP coalescing cannot move the cut, even between two length bytes.
+fun splitRows(port: int): bool {
+    val client = pgClient(config(port))
+    if (client.connect() != "") return false
+    val begin = columnsMessage(["a", "b"]).size
+    val end = good.size - completeMessage("SELECT 2").size
+    for (cut in begin until end + 1) {
+        client.stream.buffered = good.slice(0, cut)
+        val r = client.query("SELECT split $cut")
+        if (!r.succeeded || r.rows.size != 2 || r.first("a") != "one" ||
+            r.rows[1][1].value != "four" || r.command != "SELECT 2" ||
+            client.stream.buffered != "" || !client.authenticated ||
+            client.transactionState != pgTransactionIdle) {
+            client.close()
+            return false
+        }
+    }
+    val held = client.query("SELECT case 0")
+    val after = client.query("SELECT case 0")
+    client.close()
+    if (!held.succeeded || !after.succeeded || held.rows[1][0].value != "three") return false
+
+    // The limit counts bodies, not frame headers. Exercise the exact end,
+    // a refusal on the second row, and a refusal on the first row.
+    val bytes = end - begin - 10
+    for (limit in [bytes + 1, bytes, bytes - 1, 1]) {
+        val db = pgClient(PgConfig("127.0.0.1", port, "test", "test", "", 500, 2000, "disable", "", "any", maximumResultBytes = limit))
+        if (db.connect() != "") return false
+        db.stream.buffered = good.slice(0, end)
+        val result = db.query("SELECT split $end")
+        val ok = if (limit >= bytes) result.succeeded && result.rows.size == 2 && db.authenticated
+            else !result.succeeded && result.error.contains("maximumResultBytes") &&
+                result.rows.size == 0 && result.sqlState == "08007" && !db.authenticated
+        db.close()
+        if (!ok) return false
+    }
+    // A malformed frame following a complete row must still take the
+    // normal refusal path and discard the earlier row.
+    val prefix = columnsMessage(["a", "b"]) + rowMessage(["one", "two"])
+    for (bad in [message(68, [255, 255]), rowMessage(["short"]),
+        message(68, [0, 2, 0, 0, 0, 1, 120, 0, 0, 0, 2, 121]),
+        message(68, [0, 2, 255, 255, 255, 255, 255, 255, 255, 254])]) {
+        val db = pgClient(config(port))
+        if (db.connect() != "") return false
+        db.stream.buffered = prefix + bad
+        val result = db.query("SELECT split $end")
+        val ok = result.error == PG_MALFORMED_ROW && result.rows.size == 0 &&
+            result.sqlState == "08007" && !db.authenticated
+        db.close()
+        if (!ok) return false
+    }
+    true
+}
+
 trusted fun main: int {
     if (linuxArgument(0) == "server") return server()
     if (caseIn("SELECT test 18446744073709551617;", "test") != -1 ||
@@ -246,6 +303,7 @@ trusted fun main: int {
     var failures = 0
     if (port <= 0) failures = failures + 1
     else {
+        if (!splitRows(port)) { println("FAIL split rows or byte limit"); failures += 1 }
         for (index in 0 until cases) {
             // The blocking client, closed before the pool connects (the server answers one connection at a time).
             val settings = if (index == 12) copyLimited(port) else config(port)
