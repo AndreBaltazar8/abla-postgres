@@ -23,6 +23,17 @@ fun prepared(var client: PgClient): int = pgInt(client.query("SELECT count(*)::t
 fun warm(var client: PgClient, sql: string, parameters: array<PgParameter> = []): bool = client.query(sql, parameters).succeeded && client.query(sql, parameters).succeeded
 
 fun main: int {
+    // The cache classifier examines the first token only. A script uses
+    // a separate path that always drains the cache.
+    for (sql in ["  dIsCaRd ALL", "\r\nRESET ALL", "DeAlLoCaTe name", "SeT\tSESSION ROLE x",
+        " set local search_path=x", "SET SESSION AUTHORIZATION x", "RESET x; SELECT 1"]) {
+        check(pgStatementCacheResets(sql), "cache reset $sql")
+    }
+    for (sql in ["", "  ", "se", "/* comment */ RESET ALL", "-- reset\nSET ROLE x",
+        "SELECT 1; DISCARD ALL", "CREATE FUNCTION f() RETURNS void AS $$ BEGIN RESET ALL; END $$ LANGUAGE plpgsql",
+        "SET statement_timeout = 500", "SELECT 'SET ROLE x'"]) {
+        check(!pgStatementCacheResets(sql), "not a cache reset $sql")
+    }
     val config = pgConfigFromEnvironment()
     var admin = pgClient(config)
     check(admin.script("DROP TABLE IF EXISTS abla_cache_t; CREATE TABLE abla_cache_t(id int PRIMARY KEY, a text); INSERT INTO abla_cache_t VALUES (1,'x')").succeeded, "private table")

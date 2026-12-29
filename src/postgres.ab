@@ -1078,7 +1078,15 @@ fun pgStatementCacheForget(key: int): void {
 
 // Statements after which the connection's prepared statements are gone or may resolve differently.
 fun pgStatementCacheResets(sql: string): bool {
-    val words = sql.trim().uppercase().replace("\n", " ").replace("\t", " ").split(" ")
+    // The old first token must start with D, R or SET after trim. Case
+    // conversion is ASCII only; replacing tabs and newlines cannot supply a
+    // letter. Leave every possible match to the original token checks.
+    val text = sql.trim()
+    if (text.size < 3) return false
+    val firstByte = text[0] | 32
+    if (firstByte != 100 && firstByte != 114 &&
+        !(firstByte == 115 && (text[1] | 32) == 101 && (text[2] | 32) == 116)) return false
+    val words = text.uppercase().replace("\n", " ").replace("\t", " ").split(" ")
     if (words.size == 0) return false
     val first = words[0]
     if (first == "DISCARD" || first == "DEALLOCATE" || first == "RESET") return true
