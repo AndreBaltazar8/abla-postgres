@@ -901,54 +901,111 @@ private fun pgStatementLength(name: string, parse: bool, sql: string, parameters
     (if (parse) 9 + name.size + sql.size else 0) + 1 + bind + 7 + 10
 }
 
-fun pgExtendedQuery(sql: string, parameters: array<PgParameter>): string {
-    val empty: array<int> = []
-    val statement = pgExtendedStatement(sql, parameters)
-    if (statement == "") return ""
-    "$statement${pgTypedMessage(83, empty)}"
+private @inline fun pgPut32(var out: NativeByteBuffer, at: int, n: int): void {
+    out.store(at, n >>> 24)
+    out.store(at + 1, n >>> 16)
+    out.store(at + 2, n >>> 8)
+    out.store(at + 3, n)
+    return
 }
 
-// Parse, Bind, Describe and Execute of one unnamed statement, without the Sync
-// that ends a pipeline: several of these and one Sync are one round trip.
-fun pgExtendedStatement(sql: string, parameters: array<PgParameter>): string = pgNamedStatement("", true, sql, parameters)
+private fun pgPutText(var out: NativeByteBuffer, at: int, text: string): int {
+    for (i in 0 until text.size) out.store(at + i, text[i])
+    at + text.size
+}
 
-// The same for a prepared statement `name` ("" is the unnamed one): with
-// `parse`, it is (re)defined from `sql` first; without, only bound and run.
-fun pgNamedStatement(name: string, parse: bool, sql: string, parameters: array<PgParameter>): string {
-    if (pgStatementLength(name, parse, sql, parameters) < 0) return ""
-    val defined: array<int> = []
-    pgAppendCString(defined, name)
-    pgAppendCString(defined, sql)
-    pgAppendU16(defined, 0)
-
-    val bind: array<int> = []
-    bind.append(0)
-    pgAppendCString(bind, name)
-    pgAppendU16(bind, 0)
-    pgAppendU16(bind, parameters.size)
-    var index = 0
-    while (index < parameters.size) {
-        val parameter = parameters[index]
-        if (parameter.isNull) {
-            bind.append(255)
-            bind.append(255)
-            bind.append(255)
-            bind.append(255)
-        } else {
-            pgAppendU32(bind, parameter.value.size)
-            pgAppendText(bind, parameter.value)
-        }
-        index = index + 1
+private fun pgPutStatement(var out: NativeByteBuffer, start: int, name: string, parse: bool, sql: string, parameters: array<PgParameter>, length: int): int {
+    var at = start
+    if (parse) {
+        out.store(at, 80)
+        pgPut32(out, at + 1, 8 + name.size + sql.size)
+        at = pgPutText(out, at + 5, name)
+        out.store(at, 0)
+        at = pgPutText(out, at + 1, sql)
+        out.store(at, 0)
+        out.store(at + 1, 0)
+        out.store(at + 2, 0)
+        at += 3
     }
-    pgAppendU16(bind, 0)
+    out.store(at, 66)
+    // Exclude the optional Parse, Bind tag and trailing Describe and Execute.
+    pgPut32(out, at + 1, length - (at - start) - (1 + 7 + 10))
+    out.store(at + 5, 0)
+    at = pgPutText(out, at + 6, name)
+    // Statement terminator, zero format codes and unsigned parameter count.
+    out.store(at, 0)
+    pgPut32(out, at + 1, parameters.size)
+    at += 5
+    for (parameter in parameters) {
+        pgPut32(out, at, if (parameter.isNull) -1 else parameter.value.size)
+        at += 4
+        if (!parameter.isNull) at = pgPutText(out, at, parameter.value)
+    }
+    out.store(at, 0)
+    out.store(at + 1, 0)
+    // Describe and execute the unnamed portal, with no row limit.
+    out.store(at + 2, 68)
+    pgPut32(out, at + 3, 6)
+    out.store(at + 7, 80)
+    out.store(at + 8, 0)
+    out.store(at + 9, 69)
+    pgPut32(out, at + 10, 9)
+    out.store(at + 14, 0)
+    pgPut32(out, at + 15, 0)
+    at + 19
+}
 
-    val describe: array<int> = [80, 0]
-    val execute: array<int> = [0, 0, 0, 0, 0]
-    val parsed = if (parse) pgTypedMessage(80, defined) else ""
-    val bound = pgTypedMessage(66, bind)
-    val described = pgTypedMessage(68, describe)
-    val executed = pgTypedMessage(69, execute)
-    "$parsed$bound$described$executed"
+private fun pgFinishWire(var out: NativeByteBuffer, at: int, sync: bool): string {
+    val end = at + (if (sync) 5 else 0)
+    if (end != out.capacity - 1) {
+        out.close()
+        return ""
+    }
+    if (sync) {
+        out.store(at, 83)
+        pgPut32(out, at + 1, 4)
+    }
+    out.store(end, 0)
+    out.adoptString(end)
+}
+
+private fun pgOneStatement(name: string, parse: bool, sql: string, parameters: array<PgParameter>, sync: bool): string {
+    val length = pgStatementLength(name, parse, sql, parameters)
+    if (length < 0) return ""
+    val out = nativeByteBuffer(length + (if (sync) 6 else 1))
+    val end = pgPutStatement(out, 0, name, parse, sql, parameters, length)
+    pgFinishWire(out, end, sync)
+}
+
+fun pgExtendedQuery(sql: string, parameters: array<PgParameter>): string =
+    pgOneStatement("", true, sql, parameters, true)
+
+// The pipeline form omits Sync until the last statement.
+fun pgExtendedStatement(sql: string, parameters: array<PgParameter>): string =
+    pgOneStatement("", true, sql, parameters, false)
+
+fun pgNamedStatement(name: string, parse: bool, sql: string, parameters: array<PgParameter>): string =
+    pgOneStatement(name, parse, sql, parameters, false)
+
+// Closing messages are already framed. An empty plan list means all unnamed.
+private fun pgBatch(closing: string, statements: array<string>, parameters: array<array<PgParameter>>, plans: array<PgCachedPlan>): string {
+    var total = closing.size
+    val lengths: array<int> = []
+    for (i in 0 until statements.size) {
+        val n = if (plans.size == 0) pgStatementLength("", true, statements[i], parameters[i])
+            else pgStatementLength(plans[i].name, plans[i].parse, statements[i], parameters[i])
+        if (n < 0 || total > 9223372036854775801 - n) return ""
+        lengths.append(n)
+        total += n
+    }
+    val out = nativeByteBuffer(total + 6)
+    var at = pgPutText(out, 0, closing)
+    for (i in 0 until statements.size) {
+        val name = if (plans.size == 0) "" else plans[i].name
+        val parse = plans.size == 0 || plans[i].parse
+        at = pgPutStatement(out, at, name, parse, statements[i], parameters[i], lengths[i])
+    }
+    pgFinishWire(out, at, true)
 }
 
 // Close of prepared statement `name`: frees it on the server, answered by
@@ -1046,23 +1103,29 @@ class PgCachedPlan(val bytes: string, val name: string, val parse: bool, val cac
 // How connection `key` sends `sql`: bound to its prepared name, prepared now
 // under a new name (its second use), or unnamed as without the cache.
 fun pgCachePlan(key: int, sql: string, parameters: array<PgParameter>): PgCachedPlan {
+    val plan = pgChoosePlan(key, sql)
+    PgCachedPlan(pgNamedStatement(plan.name, plan.parse, sql, parameters), plan.name, plan.parse, plan.cached)
+}
+
+// Decide the name before sizing a batch. No per-statement wire image here.
+private fun pgChoosePlan(key: int, sql: string): PgCachedPlan {
     val entry = "$key|$sql"
     val clock = pgCountOf(pgCachedClock, key) + 1
     pgCachedClock.set(key, clock)
     val known = pgCachedNames.get(entry)
     if (known != null) {
         pgCachedUses.set(entry, clock)
-        return PgCachedPlan(pgNamedStatement(known, false, sql, parameters), known, false, true)
+        return PgCachedPlan("", known, false, true)
     }
     if (!pgSeenOnce.has(entry)) {
         if (pgSeenOnce.size >= pgStatementSeenLimit) pgSeenOnce.clear()
         pgSeenOnce.set(entry, true)
-        return PgCachedPlan(pgExtendedStatement(sql, parameters), "", true, false)
+        return PgCachedPlan("", "", true, false)
     }
     val number = pgCountOf(pgCachedNext, key) + 1
     pgCachedNext.set(key, number)
     val name = "abla_s$number"
-    PgCachedPlan(pgNamedStatement(name, true, sql, parameters), name, true, false)
+    PgCachedPlan("", name, true, false)
 }
 
 // Records `name` for `sql` once PostgreSQL confirmed its Parse, evicting the
@@ -1185,7 +1248,6 @@ fun PgClient.query(
     val replyTimeout = if (timeoutMilliseconds > 0) timeoutMilliseconds
         else this.config.readTimeoutMilliseconds
     val control = pgTransactionControl(sql)
-    if (pgStatementLength("", true, sql, parameters) < 0) return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
     val result = if (pgStatementCacheOn && control == 0) this.cachedExchange([sql], [parameters], replyTimeout, 0)
         else this.exchange(pgExtendedQuery(sql, parameters), replyTimeout, control)
     if (pgStatementCacheResets(sql) && this.authenticated) pgStatementCacheDrain(pgCacheKey(this.stream))
@@ -1196,7 +1258,6 @@ fun PgClient.query(
 // bound to its name, prepared under a new one, or unnamed; one Sync.
 private fun PgClient.cachedExchange(statements: array<string>, parameters: array<array<PgParameter>>, replyTimeout: int, control: int): PgResult {
     val before = this.transactionState
-    val empty: array<int> = []
     if (before == pgTransactionIdle && !this.authenticated) {
         // Refuse an impossible batch before opening a fresh session.
         for (i in 0 until statements.size) {
@@ -1207,28 +1268,21 @@ private fun PgClient.cachedExchange(statements: array<string>, parameters: array
     }
     // In an aborted, lost or unknown transaction nothing is prepared or bound by name: it fails as without the cache.
     if (before != pgTransactionIdle && before != pgTransactionOpen) {
-        var plain = ""
-        for (index in 0 until statements.size) {
-            val statement = pgExtendedStatement(statements[index], parameters[index])
-            if (statement == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
-            plain = "$plain$statement"
-        }
-        return this.exchange("$plain${pgTypedMessage(83, empty)}", replyTimeout, control, 0, statements.size)
+        return this.exchange(pgBatch("", statements, parameters, []), replyTimeout, control, 0, statements.size)
     }
     val key = pgCacheKey(this.stream)
-    var request = pgCachedClosing.get(key) ?? ""
     val plans: array<PgCachedPlan> = []
     var anyCached = false
     for (index in 0 until statements.size) {
-        val plan = if (pgTransactionControl(statements[index]) != 0) PgCachedPlan(pgExtendedStatement(statements[index], parameters[index]), "", true, false)
-            else pgCachePlan(key, statements[index], parameters[index])
-        if (plan.bytes == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
+        val plan = if (pgTransactionControl(statements[index]) != 0) PgCachedPlan("", "", true, false)
+            else pgChoosePlan(key, statements[index])
         if (plan.cached) anyCached = true
         plans.append(plan)
-        request = "$request${plan.bytes}"
     }
+    val request = pgBatch(pgCachedClosing.get(key) ?? "", statements, parameters, plans)
+    if (request == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
     pgCachedClosing.remove(key)
-    val result = this.exchange("$request${pgTypedMessage(83, empty)}", replyTimeout, control, 0, statements.size)
+    val result = this.exchange(request, replyTimeout, control, 0, statements.size)
     val alive = this.authenticated && pgCacheKey(this.stream) == key
     if (alive) {
         // The k-th Parse sent was confirmed when k ParseCompletes came back.
@@ -1247,9 +1301,9 @@ private fun PgClient.cachedExchange(statements: array<string>, parameters: array
     if (control == 1) {
         if (this.transactionState != pgTransactionFailed || !this.exchange(pgExtendedQuery("ROLLBACK", []), replyTimeout, 3).succeeded) return result
     } else if (this.completed != 0 || this.transactionState != pgTransactionIdle) return result
-    var plain = pgCacheTakeClosing(key)
-    for (index in 0 until statements.size) plain = "$plain${pgExtendedStatement(statements[index], parameters[index])}"
-    this.exchange("$plain${pgTypedMessage(83, empty)}", replyTimeout, control, 0, statements.size)
+    val plain = pgBatch(pgCachedClosing.get(key) ?? "", statements, parameters, [])
+    if (plain != "") pgCachedClosing.remove(key)
+    this.exchange(plain, replyTimeout, control, 0, statements.size)
 }
 
 // Statements sent together and answered in one round trip: the extended
@@ -1267,15 +1321,11 @@ fun PgClient.pipeline(
 ): PgResult {
     if (statements.size == 0 || statements.size != parameters.size) return PgResult(false,[],[],"","A pipeline needs one parameter list per statement")
     var control = 0
-    var request = ""
     var index = 0
     while (index < statements.size) {
         val kind = pgTransactionControl(statements[index])
         if (kind != 0 && (index != 0 || kind != 1 || statements.size == 1)) return PgResult(false,[],[],"","A pipeline may only start with BEGIN and may not end or roll back a transaction")
         if (kind == 1) control = 1
-        val statement = pgExtendedStatement(statements[index], parameters[index])
-        if (statement == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
-        request = "$request$statement"
         index = index + 1
     }
     if (control == 1 && this.transactionState != pgTransactionIdle) return PgResult(false,[],[],"","A transaction is already open; a pipeline cannot begin another","25001")
@@ -1287,9 +1337,8 @@ fun PgClient.pipeline(
         if (resets && this.authenticated) pgStatementCacheDrain(pgCacheKey(this.stream))
         return result
     }
-    val empty: array<int> = []
     this.exchange(
-        "$request${pgTypedMessage(83, empty)}",
+        pgBatch("", statements, parameters, []),
         if (timeoutMilliseconds > 0) timeoutMilliseconds else this.config.readTimeoutMilliseconds,
         control,
         0,
@@ -1320,6 +1369,7 @@ fun PgClient.script(
 }
 
 private fun PgClient.exchange(request: string, replyTimeout: int, control: int, deadline: int = 0, statements: int = 1): PgResult {
+    if (request == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
     val before = this.transactionState
     if (before == pgTransactionLost || before == pgTransactionUnknown) {
         val unknown = before == pgTransactionUnknown

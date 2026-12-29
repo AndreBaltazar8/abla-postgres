@@ -156,6 +156,8 @@ trusted fun main: int {
         "SELECT value, NULL::text AS optional FROM abla_probe WHERE id = \$1",
         [pgText("1")]
     )
+    val zero = client.query("SELECT \$1::text", [pgText(pgBytes([97, 0, 98]))])
+    if (zero.succeeded || zero.sqlState != "22021") return 203
     val invalid = client.query("SELECT abla_missing_column", [])
     val detailed = client.query("DO $$ BEGIN RAISE EXCEPTION 'abla refused' USING DETAIL = 'abla detail'; END $$", [])
     val afterError = client.query("SELECT 'ready' AS state", [])

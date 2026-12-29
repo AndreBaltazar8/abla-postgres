@@ -5,6 +5,8 @@ COMPILER := $(ABLAC)
 
 check:
 	mkdir -p build
+	$(COMPILER) build tests/wire_test.ab -o build/wire-test --fast --no-cache
+	build/wire-test
 	$(COMPILER) build tests/host_address_test.ab -o build/host-address-test --fast --no-cache
 	build/host-address-test
 	$(COMPILER) build tests/crypto_test.ab -o build/crypto-test --fast --no-cache

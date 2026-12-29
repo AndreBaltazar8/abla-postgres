@@ -1,0 +1,56 @@
+import "../src/postgres.ab"
+import "abla/io"
+import "abla/text"
+
+// Independent framing with the public byte helpers, as before the batched writer.
+fun referenceStatement(name: string, parse: bool, sql: string, parameters: array<PgParameter>): string {
+    val definition: array<int> = []
+    pgAppendCString(definition, name)
+    pgAppendCString(definition, sql)
+    pgAppendU16(definition, 0)
+    val bind: array<int> = [0]
+    pgAppendCString(bind, name)
+    pgAppendU16(bind, 0)
+    pgAppendU16(bind, parameters.size)
+    for (p in parameters) {
+        if (p.isNull) pgAppendU32(bind, 4294967295)
+        else {
+            pgAppendU32(bind, p.value.size)
+            pgAppendText(bind, p.value)
+        }
+    }
+    pgAppendU16(bind, 0)
+    val prefix = if (parse) pgTypedMessage(80, definition) else ""
+    prefix + pgTypedMessage(66, bind) + pgTypedMessage(68, [80, 0]) +
+        pgTypedMessage(69, [0, 0, 0, 0, 0])
+}
+
+fun main: int {
+    val params = [pgText(""), pgNull(), pgText(pgBytes([97, 0, 98])), pgText("café")]
+    for (sql in ["", "SELECT \$1", "SELECT '八'"]) {
+        for (name in ["", "abla_s11"]) {
+            for (parse in [false, true]) {
+                if (pgNamedStatement(name, parse, sql, params) != referenceStatement(name, parse, sql, params)) return 1
+            }
+        }
+        if (pgExtendedQuery(sql, params) != referenceStatement("", true, sql, params) + pgTypedMessage(83, [])) return 2
+    }
+    val many: array<PgParameter> = []
+    val missing = pgNull()
+    for (i in 0 until 65535) many.append(missing)
+    val full = pgExtendedQuery("", many)
+    if (full.size != 44 + 4 * 65535 || pgReadU16(full, 18) != 65535) return 3
+    many.append(missing)
+    if (pgExtendedQuery("", many) != "") return 4
+    val db = pgClient(pgConfigFromEnvironment())
+    val refused = db.pipeline(["SELECT 1", "SELECT 2"], [[], many])
+    if (refused.succeeded || !refused.error.contains("wire limit") || db.authenticated) return 6
+    var large = "x"
+    for (i in 0 until 20) large = large + large
+    val data = large + "!"
+    val wire = pgExtendedQuery("", [pgText(data)])
+    if (wire.size != 48 + data.size || pgReadU32(wire, 20) != data.size ||
+        wire.slice(24, 24 + data.size) != data) return 5
+    println("extended query bytes ok")
+    0
+}

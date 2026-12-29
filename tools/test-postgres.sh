@@ -16,6 +16,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p "$project_dir/build"
+"$compiler" build "$project_dir/tests/wire_test.ab" -o "$project_dir/build/wire-test" --fast --no-cache
+"$project_dir/build/wire-test"
 "$compiler" build "$project_dir/tests/host_address_test.ab" -o "$project_dir/build/host-address-test" --fast --no-cache
 "$project_dir/build/host-address-test"
 "$compiler" build "$project_dir/tests/result_limit_test.ab" -o "$project_dir/build/result-limit-test" --fast --no-cache
