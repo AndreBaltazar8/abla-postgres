@@ -167,7 +167,9 @@ trusted fun handle(var peer: TcpConnection): void {
             val index = caseIn(chunk, "case")
             val seed = caseIn(chunk, "fuzz")
             val split = caseIn(chunk, "split")
+            val prefix = caseIn(chunk, "prefix")
             if (chunk.contains("transaction_read_only")) peer.write(probeReply())
+            else if (prefix >= 0) peer.write(good.slice(0, prefix))
             else if (split >= 0) peer.write(good.slice(split, good.size) + ready)
             else if (index >= 0) peer.write(reply(index))
             else if (seed >= 0) peer.write(fuzzed(seed))
@@ -247,7 +249,7 @@ fun splitRows(port: int): bool {
             else !result.succeeded && result.error.contains("maximumResultBytes") &&
                 result.rows.size == 0 && result.sqlState == "08007" && !db.authenticated
         db.close()
-        if (!ok) return false
+        if (!ok || !poolPrefix(port, good.slice(0, end), limit, if (limit >= bytes) "" else "maximumResultBytes")) return false
     }
     // A malformed frame following a complete row must still take the
     // normal refusal path and discard the earlier row.
@@ -262,9 +264,50 @@ fun splitRows(port: int): bool {
         val ok = result.error == PG_MALFORMED_ROW && result.rows.size == 0 &&
             result.sqlState == "08007" && !db.authenticated
         db.close()
-        if (!ok) return false
+        if (!ok || !poolPrefix(port, prefix + bad, 1000, PG_MALFORMED_ROW)) return false
     }
-    true
+    poolSplits(port)
+}
+
+// Have the peer wait for a second command before sending the suffix.
+// Observe the parsed prefix first, even for a cut inside a length word.
+fun poolSplits(port: int): bool {
+    val begin = columnsMessage(["a", "b"]).size
+    val middle = begin + rowMessage(["one", "two"]).size
+    val end = good.size - completeMessage("SELECT 2").size
+    var pool = pgPool(config(port), PgPoolOptions(1, 1000, 200))
+    val held = poolResult(pool, pool.query("SELECT case 0"))
+    if (!held.succeeded || held.rows.size != 2) return false
+    for (cut in begin until end + 1) {
+        val id = pool.query("SELECT prefix $cut")
+        val count = if (cut < middle) 0 else if (cut < end) 1 else 2
+        val at = if (count == 0) begin else if (count == 1) middle else end
+        val tail = good.slice(at, cut)
+        val deadline = linuxMonotonicMilliseconds() + 1000
+        while (pool.connColumns[0].size != 2 || pool.connRows[0].size != count || pool.connInputs[0] != tail) {
+            if (linuxMonotonicMilliseconds() >= deadline) return false
+            pool.step(10)
+        }
+        if (pool.connResultBytes[0] != at - begin - count * 5) return false
+        pool.queueOutput(0, "SELECT split $cut")
+        val result = poolResult(pool, id)
+        if (!result.succeeded || result.rows.size != 2 || result.first("a") != "one" ||
+            result.rows[1][1].value != "four" || result.command != "SELECT 2" || pool.connInputs[0] != "") return false
+    }
+    held.rows[1][0].value == "three"
+}
+
+// Preload a complete prefix to force both frames into one readReady call.
+fun poolPrefix(port: int, prefix: string, limit: int, error: string): bool {
+    val settings = PgConfig("127.0.0.1", port, "test", "test", "", 500, 2000, "disable", "", "any", maximumResultBytes = limit)
+    var pool = pgPool(settings, PgPoolOptions(1, 1000, 200))
+    val end = good.size - completeMessage("SELECT 2").size
+    if (!poolResult(pool, pool.query("SELECT split $end")).succeeded) return false
+    pool.connInputs[0] = prefix
+    val result = poolResult(pool, pool.query("SELECT split $end"))
+    if (error == "") return result.succeeded && result.rows.size == 2 && pool.connectionCount() == 1
+    !result.succeeded && result.error.contains(error) && result.sqlState == "08007" &&
+        result.rows.size == 0 && pool.connectionCount() == 0
 }
 
 trusted fun main: int {

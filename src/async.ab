@@ -815,6 +815,30 @@ fun PgPool.handleQueryMessage(slot: int, kind: int, body: string): void {
     return
 }
 
+// Only following DataRows already in this read. No I/O, scheduling or
+// connection transitions here. Leave the first uncertain frame untouched
+// for readReady and handleQueryMessage, including the exact limit.
+private fun PgPool.bufferedRows(slot: int, input: string, start: int): int {
+    if (this.connStates[slot] != pgAsyncBusy || this.connErrors[slot] != "") return start
+    val width = this.connColumns[slot].size
+    if (width == 0) return start
+    val limit = this.config.maximumResultBytes
+    var bytes = this.connResultBytes[slot]
+    var at = start
+    while (input.size - at >= 7 && input[at] == 68) {
+        val total = 1 + pgReadU32(input, at + 1)
+        if (total < 7 || total > pgLargestMessage || total > input.size - at ||
+            bytes + (total - 5) >= limit) break
+        val row = pgReadRow(input.slice(at + 5, at + total))
+        if (!row.ok || row.values.size != width) break
+        this.connRows[slot].append(row.values)
+        bytes += total - 5
+        at += total
+    }
+    this.connResultBytes[slot] = bytes
+    at
+}
+
 fun PgPool.readReady(slot: int): void {
     if(this.connTls[slot]!=0) {
         val result=pgTlsAdded[0].receiveReady(this.connTls[slot],65536)
@@ -855,6 +879,8 @@ fun PgPool.readReady(slot: int): void {
                         this.handleTarget(slot,kind,body)
                     } else if (this.connStates[slot] == pgAsyncBusy) {
                         this.handleQueryMessage(slot, kind, body)
+                        if (kind == 68 && offset < input.size && input[offset] == 68)
+                            offset = this.bufferedRows(slot, input, offset)
                     }
                     // Notices, parameter status, and backend keys are ignored.
                 }
