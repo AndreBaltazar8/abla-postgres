@@ -51,6 +51,20 @@ fun main: int {
     val wire = pgExtendedQuery("", [pgText(data)])
     if (wire.size != 48 + data.size || pgReadU32(wire, 20) != data.size ||
         wire.slice(24, 24 + data.size) != data) return 5
+    // Shift the Bind value by each byte alignment. Compare the entire
+    // suffix too, so copying a terminator over the next field cannot hide.
+    for (offset in 0 until 9) {
+        val sql = "q".repeat(offset)
+        val empty = referenceStatement("", true, sql, [pgText("")]) + pgTypedMessage(83, [])
+        val start = 24 + offset
+        for (i in 0 until 43) {
+            val n = if (i == 41) 4096 else if (i == 42) 1048576 else i
+            val value = if (n == 0) "" else "a".repeat(n / 2) + "\x00" + "b".repeat(n - n / 2 - 1)
+            val actual = pgExtendedQuery(sql, [pgText(value)])
+            if (actual.size != empty.size + n || pgReadU32(actual, 20 + offset) != n ||
+                actual.slice(start, start + n) != value || actual.slice(start + n) != empty.slice(start)) return 7
+        }
+    }
     println("extended query bytes ok")
     0
 }

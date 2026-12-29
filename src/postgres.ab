@@ -11,6 +11,7 @@ import "abla/dns"
 import "abla/text"
 import "crypto.ab"
 import "abla/unsafe/memory"
+import "abla/unsafe/memory/raw"
 import "abla/crypto"
 import "abla/sys/linux"
 
@@ -919,8 +920,10 @@ private @inline fun pgPut32(var out: NativeByteBuffer, at: int, n: int): void {
     return
 }
 
-private fun pgPutText(var out: NativeByteBuffer, at: int, text: string): int {
-    for (i in 0 until text.size) out.store(at + i, text[i])
+private trusted fun pgPutText(var out: NativeByteBuffer, at: int, text: string): int {
+    if (at < 0 || at > out.limit - text.size) return -1
+    // Copy only the text, including embedded zeroes. The caller owns framing.
+    if (text.size != 0) ablaUnsafeCopyMemory(nativePointerAddress(out.address) + at, nativeStringDataAddress(text), text.size)
     at + text.size
 }
 
@@ -930,8 +933,10 @@ private fun pgPutStatement(var out: NativeByteBuffer, start: int, name: string, 
         out.store(at, 80)
         pgPut32(out, at + 1, 8 + name.size + sql.size)
         at = pgPutText(out, at + 5, name)
+        if (at < 0) return -1
         out.store(at, 0)
         at = pgPutText(out, at + 1, sql)
+        if (at < 0) return -1
         out.store(at, 0)
         out.store(at + 1, 0)
         out.store(at + 2, 0)
@@ -942,6 +947,7 @@ private fun pgPutStatement(var out: NativeByteBuffer, start: int, name: string, 
     pgPut32(out, at + 1, length - (at - start) - (1 + 7 + 10))
     out.store(at + 5, 0)
     at = pgPutText(out, at + 6, name)
+    if (at < 0) return -1
     // Statement terminator, zero format codes and unsigned parameter count.
     out.store(at, 0)
     pgPut32(out, at + 1, parameters.size)
@@ -949,7 +955,10 @@ private fun pgPutStatement(var out: NativeByteBuffer, start: int, name: string, 
     for (parameter in parameters) {
         pgPut32(out, at, if (parameter.isNull) -1 else parameter.value.size)
         at += 4
-        if (!parameter.isNull) at = pgPutText(out, at, parameter.value)
+        if (!parameter.isNull) {
+            at = pgPutText(out, at, parameter.value)
+            if (at < 0) return -1
+        }
     }
     out.store(at, 0)
     out.store(at + 1, 0)
@@ -967,7 +976,7 @@ private fun pgPutStatement(var out: NativeByteBuffer, start: int, name: string, 
 
 private fun pgFinishWire(var out: NativeByteBuffer, at: int, sync: bool): string {
     val end = at + (if (sync) 5 else 0)
-    if (end != out.capacity - 1) {
+    if (at < 0 || end != out.capacity - 1) {
         out.close()
         return ""
     }
@@ -1010,10 +1019,12 @@ private fun pgBatch(closing: string, statements: array<string>, parameters: arra
     }
     val out = nativeByteBuffer(total + 6)
     var at = pgPutText(out, 0, closing)
+    if (at < 0) return pgFinishWire(out, at, true)
     for (i in 0 until statements.size) {
         val name = if (plans.size == 0) "" else plans[i].name
         val parse = plans.size == 0 || plans[i].parse
         at = pgPutStatement(out, at, name, parse, statements[i], parameters[i], lengths[i])
+        if (at < 0) return pgFinishWire(out, at, true)
     }
     pgFinishWire(out, at, true)
 }
