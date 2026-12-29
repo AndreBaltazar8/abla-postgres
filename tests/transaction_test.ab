@@ -198,6 +198,13 @@ fun main: int {
     if (pgEnvironment("PG_TEST_STATEMENT_CACHE", "") == "1") pgStatementCache(true)
     if (linuxArgument(0)=="lost-begin" || linuxArgument(0)=="lost-commit" || linuxArgument(0)=="coalesced-notify") return lostBeginServer()
     if(linuxArgument(0)=="notify-proof") { coalescedNotificationChecks(); println("$checks checks, $failures failed"); return if(failures==0) 0 else 1 }
+    check(pgTransactionControl("/* a /* b */ c */ -- BEGIN\r\n seLeCt rollback and chain") == 0 &&
+        pgTransactionControl("/* unfinished /* BEGIN */ COMMIT") == 0, "only the first word can start transaction control")
+    check(pgTransactionControl("sTaRt /*x*/ transaction") == 1 && pgTransactionControl("prepare q") == 0 &&
+        pgTransactionControl("PREPARE transaction") == 2, "START and PREPARE need TRANSACTION")
+    check(pgTransactionControl("rollback work to savepoint x") == 0 &&
+        pgTransactionControl("ABORT AND no CHAIN") == 3 && pgTransactionControl("rollback AND chain") == 5,
+        "rollback still examines the remaining control words")
     lostBeginChecks()
     asyncCommitReplyChecks()
     bridgeCommitReplyChecks()

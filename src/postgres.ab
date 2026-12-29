@@ -518,12 +518,20 @@ fun pgTransactionControl(sql: string): int {
         } else if ((byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)) {
             val begin = index
             while (index < sql.size && ((sql[index]>=65 && sql[index]<=90) || (sql[index]>=97 && sql[index]<=122))) index = index + 1
-            words.append(sql.slice(begin,index).uppercase())
+            val word = sql.slice(begin,index).uppercase()
+            if (words.size == 0) {
+                if (word == "BEGIN") return 1
+                if (word == "COMMIT" || word == "END") return 2
+                if (word != "START" && word != "PREPARE" && word != "ROLLBACK" && word != "ABORT") return 0
+            }
+            words.append(word)
         } else break
     }
     if (words.size == 0) return 0
-    if (words[0] == "BEGIN" || (words[0] == "START" && words.size > 1 && words[1] == "TRANSACTION")) return 1
-    if (words[0] == "COMMIT" || words[0] == "END" || (words[0] == "PREPARE" && words.size > 1 && words[1] == "TRANSACTION")) return 2
+    if (words.size > 1 && words[1] == "TRANSACTION") {
+        if (words[0] == "START") return 1
+        if (words[0] == "PREPARE") return 2
+    }
     if (words[0] == "ROLLBACK" || words[0] == "ABORT") {
         for (word in words) if (word == "TO") return 0
         var chain=false
