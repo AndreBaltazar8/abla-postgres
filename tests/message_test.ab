@@ -215,6 +215,16 @@ trusted fun main: int {
     if (caseIn("SELECT test 18446744073709551617;", "test") != -1 ||
         caseIn("SELECT test 001;", "test") != 1 ||
         caseIn("SELECT test +1;", "test") != -1) return 5
+    // Reading the next frame leaves the first result and any incomplete tail intact.
+    val buffered = pgDisconnectedStream()
+    val tail = pgBytes([68, 0, 0])
+    buffered.buffered = message(49, []) + message(68, [1, 2]) + tail
+    val first = buffered.next(0)
+    val second = buffered.next(0)
+    val short = buffered.next(0)
+    if (!first.valid || first.kind != 49 || first.body != "" ||
+        !second.valid || second.kind != 68 || second.body != pgBytes([1, 2]) ||
+        short.valid || short.kind != 0 || buffered.buffered != tail) return 6
     val parent = linuxProcessId()
     val readyFile = "build/message-test-$parent.ready"
     val child = linuxCommand("/proc/$parent/exe").argument("server").output(readyFile).start()

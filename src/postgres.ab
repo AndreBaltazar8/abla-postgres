@@ -408,17 +408,12 @@ fun PgStream.next(timeoutMilliseconds: int, deadline: int = 0, maximumMessageByt
         enough = this.buffered.size >= 5
         if (enough) total = 1 + pgReadU32(this.buffered, 1)
     }
-    var result = PgMessage(0, "", false)
-    if (enough && total < 5) result = PgMessage(pgMalformedMessage, "", false)
-    else if (enough && total > maximumMessageBytes) result = PgMessage(pgOversizedMessage, "", false)
-    else if (enough && total >= 5 && this.buffered.size >= total) {
-        result = PgMessage(
-            this.buffered[0],
-            this.buffered.slice(5, total),
-            true
-        )
-        this.buffered = this.buffered.slice(total, this.buffered.size)
-    }
+    if (!enough) return PgMessage(0, "", false)
+    if (total < 5) return PgMessage(pgMalformedMessage, "", false)
+    if (total > maximumMessageBytes) return PgMessage(pgOversizedMessage, "", false)
+    if (this.buffered.size < total) return PgMessage(0, "", false)
+    val result = PgMessage(this.buffered[0], this.buffered.slice(5, total), true)
+    this.buffered = this.buffered.slice(total, this.buffered.size)
     result
 }
 
