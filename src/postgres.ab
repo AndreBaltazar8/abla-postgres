@@ -878,9 +878,34 @@ val PG_MALFORMED_ROW = "PostgreSQL sent a DataRow that does not match its RowDes
 val PG_MALFORMED_COMPLETE = "PostgreSQL sent a malformed CommandComplete"
 val PG_MALFORMED_LENGTH = "PostgreSQL sent an invalid message length"
 
+// Lengths include the four-byte length word but not the message tag.
+// Reject an unrepresentable count or length before allocating the batch.
+// A parameter is length-delimited, so include even embedded zero bytes.
+private fun pgBindLength(name: string, parameters: array<PgParameter>): int {
+    if (parameters.size > 65535 || name.size > 2147483635) return -1
+    var length = 12 + name.size + 4 * parameters.size
+    if (length > 2147483647) return -1
+    for (parameter in parameters) {
+        if (!parameter.isNull) {
+            if (parameter.value.size > 2147483647 - length) return -1
+            length += parameter.value.size
+        }
+    }
+    length
+}
+
+private fun pgStatementLength(name: string, parse: bool, sql: string, parameters: array<PgParameter>): int {
+    val bind = pgBindLength(name, parameters)
+    if (bind < 0 || (parse && sql.size > 2147483639 - name.size)) return -1
+    // Optional Parse, then Bind, Describe(portal) and Execute.
+    (if (parse) 9 + name.size + sql.size else 0) + 1 + bind + 7 + 10
+}
+
 fun pgExtendedQuery(sql: string, parameters: array<PgParameter>): string {
     val empty: array<int> = []
-    "${pgExtendedStatement(sql, parameters)}${pgTypedMessage(83, empty)}"
+    val statement = pgExtendedStatement(sql, parameters)
+    if (statement == "") return ""
+    "$statement${pgTypedMessage(83, empty)}"
 }
 
 // Parse, Bind, Describe and Execute of one unnamed statement, without the Sync
@@ -890,6 +915,7 @@ fun pgExtendedStatement(sql: string, parameters: array<PgParameter>): string = p
 // The same for a prepared statement `name` ("" is the unnamed one): with
 // `parse`, it is (re)defined from `sql` first; without, only bound and run.
 fun pgNamedStatement(name: string, parse: bool, sql: string, parameters: array<PgParameter>): string {
+    if (pgStatementLength(name, parse, sql, parameters) < 0) return ""
     val defined: array<int> = []
     pgAppendCString(defined, name)
     pgAppendCString(defined, sql)
@@ -1159,6 +1185,7 @@ fun PgClient.query(
     val replyTimeout = if (timeoutMilliseconds > 0) timeoutMilliseconds
         else this.config.readTimeoutMilliseconds
     val control = pgTransactionControl(sql)
+    if (pgStatementLength("", true, sql, parameters) < 0) return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
     val result = if (pgStatementCacheOn && control == 0) this.cachedExchange([sql], [parameters], replyTimeout, 0)
         else this.exchange(pgExtendedQuery(sql, parameters), replyTimeout, control)
     if (pgStatementCacheResets(sql) && this.authenticated) pgStatementCacheDrain(pgCacheKey(this.stream))
@@ -1171,26 +1198,36 @@ private fun PgClient.cachedExchange(statements: array<string>, parameters: array
     val before = this.transactionState
     val empty: array<int> = []
     if (before == pgTransactionIdle && !this.authenticated) {
+        // Refuse an impossible batch before opening a fresh session.
+        for (i in 0 until statements.size) {
+            if (pgStatementLength("", true, statements[i], parameters[i]) < 0) return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
+        }
         val error = this.connect()
         if (error != "") return PgResult(false,[],[],"",error,"08001")
     }
     // In an aborted, lost or unknown transaction nothing is prepared or bound by name: it fails as without the cache.
     if (before != pgTransactionIdle && before != pgTransactionOpen) {
         var plain = ""
-        for (index in 0 until statements.size) plain = "$plain${pgExtendedStatement(statements[index], parameters[index])}"
+        for (index in 0 until statements.size) {
+            val statement = pgExtendedStatement(statements[index], parameters[index])
+            if (statement == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
+            plain = "$plain$statement"
+        }
         return this.exchange("$plain${pgTypedMessage(83, empty)}", replyTimeout, control, 0, statements.size)
     }
     val key = pgCacheKey(this.stream)
-    var request = pgCacheTakeClosing(key)
+    var request = pgCachedClosing.get(key) ?? ""
     val plans: array<PgCachedPlan> = []
     var anyCached = false
     for (index in 0 until statements.size) {
         val plan = if (pgTransactionControl(statements[index]) != 0) PgCachedPlan(pgExtendedStatement(statements[index], parameters[index]), "", true, false)
             else pgCachePlan(key, statements[index], parameters[index])
+        if (plan.bytes == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
         if (plan.cached) anyCached = true
         plans.append(plan)
         request = "$request${plan.bytes}"
     }
+    pgCachedClosing.remove(key)
     val result = this.exchange("$request${pgTypedMessage(83, empty)}", replyTimeout, control, 0, statements.size)
     val alive = this.authenticated && pgCacheKey(this.stream) == key
     if (alive) {
@@ -1236,7 +1273,9 @@ fun PgClient.pipeline(
         val kind = pgTransactionControl(statements[index])
         if (kind != 0 && (index != 0 || kind != 1 || statements.size == 1)) return PgResult(false,[],[],"","A pipeline may only start with BEGIN and may not end or roll back a transaction")
         if (kind == 1) control = 1
-        request = "$request${pgExtendedStatement(statements[index], parameters[index])}"
+        val statement = pgExtendedStatement(statements[index], parameters[index])
+        if (statement == "") return PgResult(false, [], [], "", "PostgreSQL message length or parameter count exceeds the wire limit")
+        request = "$request$statement"
         index = index + 1
     }
     if (control == 1 && this.transactionState != pgTransactionIdle) return PgResult(false,[],[],"","A transaction is already open; a pipeline cannot begin another","25001")

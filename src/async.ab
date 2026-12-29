@@ -1117,7 +1117,9 @@ fun PgPool.query(
     timeoutMilliseconds: int = 0
 ): int {
     if (pgTransactionControl(sql) != 0) return this.enqueue(pgAsyncRejectedOp,transaction,"Use pool.begin(), commit() or rollback() for transaction boundaries",timeoutMilliseconds)
-    this.enqueue(pgAsyncQueryOp, transaction, pgExtendedQuery(sql, parameters), timeoutMilliseconds)
+    val request = pgExtendedQuery(sql, parameters)
+    if (request == "") return this.enqueue(pgAsyncRejectedOp, transaction, "PostgreSQL message length or parameter count exceeds the wire limit", timeoutMilliseconds)
+    this.enqueue(pgAsyncQueryOp, transaction, request, timeoutMilliseconds)
 }
 
 fun PgPool.execute(

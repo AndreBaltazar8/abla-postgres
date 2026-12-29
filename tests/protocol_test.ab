@@ -125,6 +125,26 @@ trusted fun main: int {
 
     val config = pgConfigFromEnvironment()
     val client = pgClient(config)
+    // A server-side Bind failure would abort the transaction. A reconnect
+    // would lose the backend PID, and sending the pipeline prefix would
+    // advance the sequence even if the remaining commands rolled back.
+    val tooMany: array<PgParameter> = []
+    val missing = pgNull()
+    for (i in 0 until 65536) tooMany.append(missing)
+    for (cached in [false, true]) {
+        pgStatementCache(cached)
+        val pid = client.query("SELECT pg_backend_pid() AS pid").first("pid")
+        if (pid == "" || !client.query("BEGIN").succeeded) return 204
+        if (!client.query("CREATE TEMP SEQUENCE wire_probe").succeeded) return 205
+        val oversized = client.query("SELECT 1", tooMany)
+        val batch = client.pipeline(["SELECT nextval('wire_probe')", "SELECT 2"], [[], tooMany])
+        if (oversized.succeeded || batch.succeeded ||
+            !oversized.error.contains("wire limit") || !batch.error.contains("wire limit")) return 206
+        val next = client.query("SELECT pg_backend_pid() AS pid, nextval('wire_probe') AS n")
+        if (!next.succeeded || next.first("pid") != pid || next.first("n") != "1") return 207
+        if (!client.query("ROLLBACK").succeeded) return 208
+    }
+    pgStatementCache(false)
     val created = client.execute(
         "CREATE TABLE IF NOT EXISTS abla_probe (id bigint PRIMARY KEY, value text NOT NULL)",
         [])
