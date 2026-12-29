@@ -820,24 +820,31 @@ class PgRowParse(val ok: bool, val values: array<PgValue>)
 
 fun pgReadRow(body: string): PgRowParse {
     val row: array<PgValue> = []
-    if (body.size < 2) return PgRowParse(false, row)
+    val ok = pgReadValues(body, row)
+    PgRowParse(ok, row)
+}
+
+// On failure keep every complete field for pgReadRow's public partial result.
+// The blocking client only needs the success bit and the values themselves.
+private fun pgReadValues(body: string, var row: array<PgValue>): bool {
+    if (body.size < 2) return false
     val count = pgReadU16(body, 0)
     var index = 2
     var column = 0
     while (column < count) {
-        if (index + 4 > body.size) return PgRowParse(false, row)
+        if (index + 4 > body.size) return false
         val length = pgReadU32(body, index)
         index = index + 4
         if (length == 4294967295) row.append(PgValue("", true))
         // pgReadU32 is unsigned: a negative length other than -1 is above every body size, and refused here.
-        else if (length > body.size - index) return PgRowParse(false, row)
+        else if (length > body.size - index) return false
         else {
             row.append(PgValue(body.slice(index, index + length), false))
             index = index + length
         }
         column = column + 1
     }
-    PgRowParse(index == body.size, row)
+    index == body.size
 }
 
 /** A DataRow's values, as far as they can be read: pgReadRow says whether the message was well formed. */
@@ -1438,17 +1445,18 @@ private fun PgClient.exchange(request: string, replyTimeout: int, control: int, 
             }
         } else if (message.kind == 68 && error == "") {
             resultBytes = resultBytes + message.body.size
-            val row = pgReadRow(message.body)
+            val row: array<PgValue> = []
+            val ok = pgReadValues(message.body, row)
             if (resultBytes > this.config.maximumResultBytes) {
                 error = "PostgreSQL returned more than ${this.config.maximumResultBytes} bytes of rows (PgConfig.maximumResultBytes): read the result in pieces"
                 rows.clear()
                 transportFailed = true
-            } else if (!row.ok || row.values.size != width) {
+            } else if (!ok || row.size != width) {
                 // A DataRow's values follow the RowDescription before it, one each: anything else is out of step.
                 error = PG_MALFORMED_ROW
                 rows.clear()
                 transportFailed = true
-            } else rows.append(row.values)
+            } else rows.append(row)
         } else if (message.kind == 67 && error == "") {
             command = pgCommandTag(message.body)
             if (command == "") {

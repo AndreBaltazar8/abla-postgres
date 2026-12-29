@@ -215,6 +215,18 @@ trusted fun main: int {
     if (caseIn("SELECT test 18446744073709551617;", "test") != -1 ||
         caseIn("SELECT test 001;", "test") != 1 ||
         caseIn("SELECT test +1;", "test") != -1) return 5
+    // A public parse keeps complete fields preceding a truncated one.
+    val body = pgBytes([0, 3, 0, 0, 0, 1, 97, 255, 255, 255, 255, 0, 0, 0, 0])
+    for (end in 0 until body.size + 1) {
+        val partial = pgReadRow(body.slice(0, end))
+        val expected = if (end < 7) 0 else if (end < 11) 1 else if (end < body.size) 2 else 3
+        if (partial.ok != (end == body.size) || partial.values.size != expected ||
+            (expected >= 1 && partial.values[0].value != "a") ||
+            (expected >= 2 && !partial.values[1].isNull) ||
+            (expected == 3 && (partial.values[2].isNull || partial.values[2].value != ""))) return 7
+    }
+    val huge = pgReadRow(pgBytes([255, 255]))
+    if (huge.ok || huge.values.size != 0) return 8
     // Reading the next frame leaves the first result and any incomplete tail intact.
     val buffered = pgDisconnectedStream()
     val tail = pgBytes([68, 0, 0])
@@ -253,6 +265,10 @@ trusted fun main: int {
                     pooled.succeeded && pooled.rows.size == 2 && pooled.first("b") == "two"
                 if (!fine) { println("FAIL case 0: ${describe(result)}; pool ${describe(pooled)}"); failures = failures + 1 }
             } else {
+                if (index >= 1 && index <= 5 && (result.error != PG_MALFORMED_ROW || pooled.error != PG_MALFORMED_ROW)) {
+                    println("FAIL malformed row $index: ${result.error}, ${pooled.error}")
+                    failures = failures + 1
+                }
                 if (result.succeeded || pooled.succeeded) {
                     println("FAIL case $index accepted: ${describe(result)}; pool ${describe(pooled)}")
                     failures = failures + 1
