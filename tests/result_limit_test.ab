@@ -2,6 +2,7 @@ import "../src/postgres.ab"
 import "../src/async.ab"
 import "abla/io"
 import "abla/fs"
+import "abla/process/arguments"
 import "abla/process/time"
 import "abla/sys/linux/net"
 import "abla/sys/linux"
@@ -50,7 +51,7 @@ trusted fun main: int {
     if(linuxArgument(0)=="server") return server()
     val parent=linuxProcessId()
     val ready="build/result-limit-$parent.ready"
-    val child=linuxCommand("/proc/$parent/exe").argument("server").output(ready).start()
+    val child=linuxCommand(processExecutable()).argument("server").output(ready).start()
     val readyDeadline=linuxMonotonicMilliseconds()+3000
     var port=0
     while(port<=0 && linuxMonotonicMilliseconds()<readyDeadline) { port=pgInt(linuxReadFile(ready,64).trim()); if(port<=0) sleep(5) }

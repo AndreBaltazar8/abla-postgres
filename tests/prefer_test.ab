@@ -3,6 +3,7 @@ import "../src/async.ab"
 import "../src/tls.ab"
 import "abla/io"
 import "abla/fs"
+import "abla/process/arguments"
 import "abla/process/time"
 import "abla/sys/linux/net"
 import "abla/sys/linux"
@@ -92,7 +93,7 @@ class Running(val process: int, val port: int, val ready: string)
 trusted fun startServer(mode: string): Running {
     val parent=linuxProcessId()
     val ready="build/prefer-$mode-$parent.ready"
-    val child=linuxCommand("/proc/$parent/exe").argument("server").argument(mode).output(ready).start()
+    val child=linuxCommand(processExecutable()).argument("server").argument(mode).output(ready).start()
     val readyDeadline=linuxMonotonicMilliseconds()+3000
     var port=0
     while(port<=0 && linuxMonotonicMilliseconds()<readyDeadline) { port=pgInt(linuxReadFile(ready,64).split("\n")[0].trim()); if(port<=0) sleep(5) }
