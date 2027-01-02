@@ -126,6 +126,10 @@ fun main: int {
         return 2
     }
     val listener = tcpListen(pgParsePositiveInt(processArgument(2), 0))
+    if (listener.descriptor < 0) {
+        println("port in use")
+        return 3
+    }
     println("relay ready")
     while (true) {
         val client = listener.accept()

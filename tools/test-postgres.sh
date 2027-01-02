@@ -291,11 +291,20 @@ run_binding() {
             ss -ltn "sport = :$candidate" | grep -q LISTEN || { echo "$candidate"; return; }
         done
     }
-    start_relay() { # CERT MODE: starts a relay to the server; its port is $relay_port
-        relay_port=$(free_port)
-        "$project_dir/build/binding-relay" "$work/$1.pem" "$work/$1.key" "$relay_port" "$port" "$2" >"$work/relay-$relay_port.log" 2>&1 &
-        relays="$relays $!"
-        until grep -q 'relay ready' "$work/relay-$relay_port.log" 2>/dev/null; do sleep 0.2; done
+    # CERT MODE: starts a relay to the server; its port is $relay_port. An outgoing connection can hold a port that
+    # free_port took for free, so the relay says when it can't listen, and the next port is tried.
+    start_relay() {
+        for attempt in 1 2 3 4 5; do
+            relay_port=$(free_port)
+            relay_log="$work/relay-$relay_port.log"
+            "$project_dir/build/binding-relay" "$work/$1.pem" "$work/$1.key" "$relay_port" "$port" "$2" >"$relay_log" 2>&1 &
+            relay=$!
+            relays="$relays $relay"
+            while kill -0 "$relay" 2>/dev/null && ! grep -q 'relay ready' "$relay_log"; do sleep 0.2; done
+            if grep -q 'relay ready' "$relay_log"; then return; fi
+        done
+        echo "FAIL the relay didn't start: $(cat "$relay_log")"
+        exit 1
     }
     expect_binding() { # WHAT PORT CHANNEL_BINDING: "ok", or "refused" with a text
         got=$(POSTGRES_HOST=127.0.0.1 POSTGRES_PORT="$2" POSTGRES_DB=abla_test POSTGRES_USER=postgres POSTGRES_PASSWORD="$password" \
