@@ -62,7 +62,7 @@ fun main: int {
             val value = if (n == 0) "" else "a".repeat(n / 2) + "\x00" + "b".repeat(n - n / 2 - 1)
             val actual = pgExtendedQuery(sql, [pgText(value)])
             if (actual.size != empty.size + n || pgReadU32(actual, 20 + offset) != n ||
-                actual.slice(start, start + n) != value || actual.slice(start + n) != empty.slice(start)) return 7
+                actual.slice(start, start + n) != value || actual.slice(start + n, actual.size) != empty.slice(start, empty.size)) return 7
         }
     }
     println("extended query bytes ok")
