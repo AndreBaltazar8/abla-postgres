@@ -1,3 +1,6 @@
 name = "abla-postgres"
 version = "0.4.0"
+description = "PostgreSQL client that speaks the wire protocol directly, without libpq"
+license = "MPL-2.0"
+compiler = ">=0.2.96"
 entry = "src/postgres.ab"
