@@ -1,3 +1,4 @@
+import "abla/array"
 import "../src/async.ab"
 import "abla/io"
 import "../src/postgres.ab"
@@ -23,11 +24,7 @@ fun asyncDrain(var pool: PgPool, count: int): array<PgAsyncResult> {
     while (collected.size < count && loops < 2000) {
         pool.step(10)
         val results = pool.takeResults()
-        var index = 0
-        while (index < results.size) {
-            collected.append(results[index])
-            index = index + 1
-        }
+        collected.appendAll(results)
         loops = loops + 1
     }
     collected

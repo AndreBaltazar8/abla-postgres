@@ -20,6 +20,7 @@
 // in issue order. DNS names require resolvedCandidates supplied by an off-loop
 // resolver; query()/step(0) never invoke a blocking DNS/NSS lookup.
 
+import "abla/array"
 import "postgres.ab"
 import "abla/dns"
 import "abla/text"
@@ -264,10 +265,7 @@ fun pgConfigFromUrl(url: string): PgConfig {
 }
 
 fun pgAsyncHex(byte: int): int {
-    if (byte >= 48 && byte <= 57) byte - 48
-    else if (byte >= 65 && byte <= 70) byte - 55
-    else if (byte >= 97 && byte <= 102) byte - 87
-    else -1
+    asciiHexValue(byte)
 }
 
 fun pgAsyncPercentDecode(value: string): string {
@@ -1200,11 +1198,7 @@ fun PgPool.step(timeoutMilliseconds: int = 0): int {
 
 fun PgPool.takeResults(): array<PgAsyncResult> {
     val taken: array<PgAsyncResult> = []
-    var index = 0
-    while (index < this.results.size) {
-        taken.append(this.results[index])
-        index = index + 1
-    }
+    taken.appendAll(this.results)
     this.results = []
     taken
 }
