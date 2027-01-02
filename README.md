@@ -1,27 +1,5 @@
 # Abla Postgres
 
-`POSTGRES_HOST` accepts ordered comma-separated IPv4/DNS candidates, with an
-optional `:port` per candidate (otherwise `POSTGRES_PORT`). Authentication,
-TLS, and a writable-target probe share one connect deadline across candidates;
-`POSTGRES_TARGET_SESSION_ATTRS=any` explicitly permits read-only connections.
-The default is `read-write`. Async pool callers must supply `resolvedCandidates` for DNS names from a resolver outside the event loop; uncached names are refused immediately rather than blocking `query()` or `step(0)`. Numeric addresses and localhost need no lookup. A `25006` read-only error discards that session and
-fails the operation; a later independent operation can select a writer. No SQL
-is replayed during failover. `pgConfigWithTimeouts` retains this policy when
-giving a checkpoint connection a separate budget. The bounded connector uses
-IPv4/DNS and `/etc/hosts`, without invoking arbitrary blocking NSS resolvers.
-
-For an SSH tunnel, the optional trailing `PgConfig.hostAddress` can set an
-IPv4 TCP destination while `host` stays the logical DNS name used by verify-full
-TLS and SNI. For example, use `host="pg.example.test"`, `port=55472`,
-`hostAddress="127.0.0.1"`, `sslMode="verify-full"` and the server CA.
-The override accepts exactly one logical host and a numeric IPv4 address;
-malformed addresses, IPv6 and multi-host overrides are refused. Empty (the
-default) retains ordinary resolution and multi-host behavior. Sync clients,
-async pools and timeout/candidate copies preserve this separation; an explicit
-override takes precedence over an async off-loop address cache. No TLS policy
-is weakened, and this constructor field does not introduce an ambient
-`PGHOSTADDR` environment override.
-
 Abla Postgres is a PostgreSQL client written in
 [Abla](https://github.com/AndreBaltazar8/ablac) for Abla Linux services. It
 speaks the PostgreSQL v3 wire protocol directly, so applications do not need
@@ -40,27 +18,62 @@ The current release includes:
   authentication;
 - RFC-compatible SHA-256/HMAC/PBKDF2 proofs from `abla/crypto`, with server-signature
   verification;
-- TLS, by its own import (abla/tls/pure: no OpenSSL, no libc); 
+- TLS, by its own import (abla/tls/pure: no OpenSSL, no libc);
+- pipelines and an optional prepared statement cache;
+- an async pool;
 - environment-based configuration; and
 - numeric IPv4 plus Docker/Icy service-name resolution.
 
-## Import
+## Start
 
-For the GitHub import, review the locked socket helpers before granting
-`abla-postgres = ["trusted.native"]` under `[dependencyCompileCapabilities]` in your app’s `abla.toml`.
+With [Abla](https://abla.dev) installed, make a project and add the package:
 
-`abla-postgres` is an Abla package whose entry point is `src/postgres.ab`.
-Once your project has locked the GitHub dependency, import it with:
+```sh
+ablac new my-app
+cd my-app
+ablac package add AndreBaltazar8/abla-postgres
+```
+
+The client opens sockets itself, so Abla asks you to approve its native code.
+Review it (`.abla/packages/abla-postgres/source`), then add this to `abla.toml`:
+
+```toml
+[dependencyCompileCapabilities]
+abla-postgres = ["trusted.native"]
+```
+
+Replace `src/main.ab` with this program:
 
 ```abla
 import github("AndreBaltazar8/abla-postgres")
+import "abla/io"
+
+fun main: int {
+    val database = pgClient(pgConfigFromEnvironment())
+    val found = database.query("SELECT \$1::int + 1 AS answer", [pgText("41")])
+    database.close()
+    if (!found.succeeded) {
+        println("query failed: ${found.error}")
+        return 1
+    }
+    println("answer: ${found.first("answer")}")
+    0
+}
 ```
 
-During sibling-checkout development, import it directly:
+Without a server at hand, start one with Docker, then run the program:
 
-```abla
-import "../../abla-postgres/src/postgres.ab"
+```sh
+docker run -d --rm --name my-app-db -e POSTGRES_PASSWORD=change-me -p 127.0.0.1:5432:5432 postgres:16-alpine
+export POSTGRES_HOST=127.0.0.1 POSTGRES_DB=postgres POSTGRES_USER=postgres POSTGRES_PASSWORD=change-me
+ablac run        # answer: 42
 ```
+
+The server takes a few seconds to start; until then the program says it could
+not connect.
+
+In a checkout beside this one, import the source directly:
+`import "../../abla-postgres/src/postgres.ab"`.
 
 ## Before you upgrade
 
@@ -127,6 +140,30 @@ certificate has none, and then `prefer` uses plain SCRAM and `require` refuses. 
 through a TLS-terminating relay with another certificate (refused), a relay that strips PLUS from the offer (refused),
 and one that leaves PLUS only (works).
 
+## Hosts, failover and tunnels
+
+`POSTGRES_HOST` accepts ordered comma-separated IPv4/DNS candidates, with an
+optional `:port` per candidate (otherwise `POSTGRES_PORT`). Authentication,
+TLS, and a writable-target probe share one connect deadline across candidates;
+`POSTGRES_TARGET_SESSION_ATTRS=any` explicitly permits read-only connections.
+The default is `read-write`. Async pool callers must supply `resolvedCandidates` for DNS names from a resolver outside the event loop; uncached names are refused immediately rather than blocking `query()` or `step(0)`. Numeric addresses and localhost need no lookup. A `25006` read-only error discards that session and
+fails the operation; a later independent operation can select a writer. No SQL
+is replayed during failover. `pgConfigWithTimeouts` retains this policy when
+giving a checkpoint connection a separate budget. The bounded connector uses
+IPv4/DNS and `/etc/hosts`, without invoking arbitrary blocking NSS resolvers.
+
+For an SSH tunnel, the optional trailing `PgConfig.hostAddress` can set an
+IPv4 TCP destination while `host` stays the logical DNS name used by verify-full
+TLS and SNI. For example, use `host="pg.example.test"`, `port=55472`,
+`hostAddress="127.0.0.1"`, `sslMode="verify-full"` and the server CA.
+The override accepts exactly one logical host and a numeric IPv4 address;
+malformed addresses, IPv6 and multi-host overrides are refused. Empty (the
+default) retains ordinary resolution and multi-host behavior. Sync clients,
+async pools and timeout/candidate copies preserve this separation; an explicit
+override takes precedence over an async off-loop address cache. No TLS policy
+is weakened, and this constructor field does not introduce an ambient
+`PGHOSTADDR` environment override.
+
 ## Querying
 
 Configuration follows the variables used by the official PostgreSQL image:
@@ -166,7 +203,7 @@ fun main: int {
     )
     database.close()
     if (!found.succeeded) {
-        // found.error contains a bounded connection, protocol, or server error.
+        // found.error has the connection, protocol, or server error.
         1
     } else if (found.rows.size == 0) 2
     else if (found.first("email") == "alex@example.com") 0
@@ -390,23 +427,23 @@ and are outside this client module.
 One-shot helpers open one bounded connection per call. `PgClient` and
 `pgSessionQuery` reuse an authenticated connection and drain ordinary SQL
 errors through `ReadyForQuery`, while transport failures invalidate the session
-and preserve explicit transaction loss. Prepared statement reuse, binary values,
-and cancellation remain future additions.
+and preserve explicit transaction loss. Binary values and cancellation remain
+future additions.
 
 ## License
 
 Abla Postgres is licensed under the [Mozilla Public License 2.0](LICENSE).
 
-Authentication frames are limited to64KiB. Connection deadlines include CPU derivation, startup/password/SASL writes, TLS reads/handshake and teardown. Pre-detach NOTIFY frames are retained with a256KiB per-connection bound and transferred before any partial input frame.
+Authentication frames are limited to 64 KiB. Connection deadlines include CPU derivation, startup/password/SASL writes, TLS reads/handshake and teardown. Pre-detach NOTIFY frames are retained with a 256 KiB per-connection bound and transferred before any partial input frame.
 
 ### Checked SQL literals
 
-With a compiler that provides `abla/sql`, import the optional `src/sql.ab`
-adapter alongside the usual client or pool module:
+Import the optional `sql` adapter alongside the usual client or pool module:
 
 ```abla
 import "abla/sql"
-import "path/to/abla-postgres/src/sql.ab"
+import github("AndreBaltazar8/abla-postgres/sql")
+
 val statement = $sql("SELECT name FROM players WHERE id=${id}::uuid")
 val result = client.query(statement)
 ```
